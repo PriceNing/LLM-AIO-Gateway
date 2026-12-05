@@ -67,7 +67,6 @@ _META: dict[str, dict] = {
     "tool_only_limit": {
         "group": "tools", "unit": "count", "min": 0, "max": 1000,
         "hint": "settings.hint.toolOnlyLimit",
-        "danger": {"when": "lte", "value": 0, "key": "settings.danger.toolOnlyLimitOff"},
     },
     "repair_tool_leaks": {
         "group": "tools", "unit": "bool",

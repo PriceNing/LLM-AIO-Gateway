@@ -72,6 +72,8 @@ def test_zero_means_disable_and_is_allowed_where_declared():
     assert validate("max_request_body_bytes", 0) == 0
     assert validate("max_tokens", 0) == 0
     assert validate("tool_only_limit", 0) == 0
+    assert validate("tool_only_limit", 20) == 20
+    assert schema()["tool_only_limit"]["default"] == 0
     # request_log_max 例外：0 会让内存滚动日志为空，界面与 API 都不允许
     with pytest.raises(SettingsValidationError):
         validate("request_log_max", 0)
@@ -126,7 +128,8 @@ def test_danger_rules_are_value_dependent():
     assert settings_schema.danger_for("allow_private_upstream_hosts", False) is None
     assert settings_schema.danger_for("request_log_capture_payloads", False) == "settings.danger.payloadCaptureOff"
     assert settings_schema.danger_for("repair_tool_leaks", True) is None
-    assert settings_schema.danger_for("tool_only_limit", 0) == "settings.danger.toolOnlyLimitOff"
+    assert settings_schema.danger_for("tool_only_limit", 0) is None
+    assert settings_schema.danger_for("tool_only_limit", 20) is None
     # 非数字输入不得让判定抛异常
     assert settings_schema.danger_for("max_request_body_bytes", "junk") is None
 

@@ -29,7 +29,9 @@ def default_config() -> dict:
             "reasoning_max_tokens": 32768,
             "temperature": 0.7,
             "max_request_body_bytes": 134217728,
-            "tool_only_limit": 20,
+            # 连续纯工具调用断路器阈值（0 = 关闭）。默认关闭，避免长链路 Agent 在
+            # 连续多轮工具调用时被剥离 tools，引发缓存失效或未解析工具文本。
+            "tool_only_limit": 0,
             "min_image_max_tokens": 2000,
             "litellm_request_timeout": 120,
             "same_target_retry_limit": 1,

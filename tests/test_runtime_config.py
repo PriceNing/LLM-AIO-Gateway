@@ -151,6 +151,7 @@ def test_lazy_read_keys_follow_config(temp_config, monkeypatch):
     from app.security import session_ttl_hours
     from app.services.lite_llm import min_image_max_tokens
 
+    assert tool_only_limit() == 0
     temp_config.patch("defaults", {
         "tool_only_limit": 3,
         "min_image_max_tokens": 777,
@@ -174,9 +175,10 @@ def test_lazy_read_keys_fall_back_on_garbage(temp_config):
     from app.security import session_ttl_hours
     from app.services.lite_llm import min_image_max_tokens
 
-    temp_config.patch("defaults", {"session_ttl_hours": "abc", "min_image_max_tokens": None})
+    temp_config.patch("defaults", {"session_ttl_hours": "abc", "min_image_max_tokens": None, "tool_only_limit": "bad"})
     assert session_ttl_hours() == 12
     assert min_image_max_tokens() == 2000
+    assert tool_only_limit() == 0
 
 
 def test_session_ttl_only_affects_new_sessions(temp_config):

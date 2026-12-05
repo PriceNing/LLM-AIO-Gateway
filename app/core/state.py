@@ -144,11 +144,11 @@ class TTLDict:
 
 
 def tool_only_limit() -> int:
-    """工具调用循环断路器阈值（每次现读，设置页改完立即生效）。"""
+    """工具调用循环断路器阈值（每次现读，设置页改完立即生效；0 表示关闭）。"""
     try:
-        return max(0, int(get_default("tool_only_limit", 20)))
+        return max(0, int(get_default("tool_only_limit", 0)))
     except (TypeError, ValueError):
-        return 20
+        return 0
 
 
 tool_only_turns = TTLDict(

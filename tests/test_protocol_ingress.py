@@ -880,6 +880,125 @@ async def test_prepare_request_policy_can_preprocess_request_and_update_internal
 
 
 @pytest.mark.asyncio
+async def test_prepare_request_policy_default_tool_only_limit_does_not_strip_after_20_plus_turns(monkeypatch):
+    from app.config import default_config
+    from app.core import policy
+    from app.core.state import TTLDict
+
+    monkeypatch.setattr(policy, "apply_routing_rules", lambda *_: RoutingDecision(
+        requested_model="source-model",
+        resolved_model="source-model",
+        target=RouteTarget(model="target-model", provider_id="target-provider"),
+        matched=False,
+    ))
+    warnings = []
+    monkeypatch.setattr(policy._app_log, "warning", lambda fmt, *args: warnings.append(fmt % args if args else fmt))
+
+    default_limit = default_config()["defaults"]["tool_only_limit"]
+    assert default_limit == 0
+
+    turns = TTLDict(ttl_seconds=600, max_size=100)
+    conv_key = "conv-default-no-strip"
+    turns[conv_key] = 25
+
+    req = chat_completions_to_internal({
+        "model": "source-model",
+        "messages": [{"role": "user", "content": "keep going"}],
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+        "tool_choice": "auto",
+    })
+
+    result = await prepare_request_policy(
+        req,
+        username="alice",
+        api_key_value="key",
+        preprocess_request=_fake_preprocess_request,
+        conversation_cache_key=lambda *_: conv_key,
+        tool_only_turns=turns,
+        tool_only_limit=default_limit,
+        log_label="chat",
+    )
+
+    assert result.tool_only_limited is False
+    assert request_has_tools(req) is True
+    assert len(req.tools) == 1
+    assert req.tool_choice == "auto"
+    assert not any("TOOL_ONLY_LIMIT" in msg for msg in warnings)
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_policy_positive_tool_only_limit_strips_tools_and_logs_warning(monkeypatch):
+    from app.core import policy
+    from app.core.state import TTLDict
+
+    monkeypatch.setattr(policy, "apply_routing_rules", lambda *_: RoutingDecision(
+        requested_model="source-model",
+        resolved_model="source-model",
+        target=RouteTarget(model="target-model", provider_id="target-provider"),
+        matched=True,
+    ))
+    warnings = []
+    monkeypatch.setattr(policy._app_log, "warning", lambda fmt, *args: warnings.append(fmt % args if args else fmt))
+
+    turns = TTLDict(ttl_seconds=600, max_size=100)
+    long_conv_key = "conv-" + ("x" * 70) + "-TAIL_SHOULD_TRUNCATE"
+
+    # Below threshold: tools remain intact and no warning is emitted
+    turns[long_conv_key] = 2
+    req_below = chat_completions_to_internal({
+        "model": "source-model",
+        "messages": [{"role": "user", "content": "step 3"}],
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+        "tool_choice": "auto",
+    })
+    result_below = await prepare_request_policy(
+        req_below,
+        username="alice",
+        api_key_value="key",
+        preprocess_request=_fake_preprocess_request,
+        conversation_cache_key=lambda *_: long_conv_key,
+        tool_only_turns=turns,
+        tool_only_limit=3,
+        log_label="chat",
+    )
+    assert result_below.tool_only_limited is False
+    assert request_has_tools(req_below) is True
+    assert warnings == []
+
+    # At/above threshold: tools are stripped and a structured warning is emitted
+    turns[long_conv_key] = 3
+    req_at_limit = chat_completions_to_internal({
+        "model": "source-model",
+        "messages": [{"role": "user", "content": "step 4"}],
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+        "tool_choice": "auto",
+    })
+    result_at_limit = await prepare_request_policy(
+        req_at_limit,
+        username="alice",
+        api_key_value="key",
+        preprocess_request=_fake_preprocess_request,
+        conversation_cache_key=lambda *_: long_conv_key,
+        tool_only_turns=turns,
+        tool_only_limit=3,
+        log_label="chat",
+    )
+    assert result_at_limit.tool_only_limited is True
+    assert request_has_tools(req_at_limit) is False
+    assert req_at_limit.tools == []
+    assert req_at_limit.tool_choice is None
+    assert len(warnings) == 1
+    msg = warnings[0]
+    assert "[chat TOOL_ONLY_LIMIT]" in msg
+    assert f"conv_key={long_conv_key[:60]}" in msg
+    assert "TAIL_SHOULD_TRUNCATE" not in msg
+    assert "turns=3" in msg
+    assert "limit=3" in msg
+    assert "model=target-model" in msg
+    assert "provider=target-provider" in msg
+
+
+@pytest.mark.asyncio
 async def test_preprocess_messages_replaces_current_images(monkeypatch):
     req = chat_completions_to_internal({
         "model": "gpt-test",
