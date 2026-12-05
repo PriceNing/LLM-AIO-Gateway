@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-06
+
+### Fixed
+- **默认关闭 `tool_only_limit` 断路器（`20 -> 0`），避免长链路 Agent 在连续多轮工具调用时被静默剥离 `tools`。** 此前默认 20 轮纯工具回合会在第 21 轮静默清空请求的 `tools` 与 `tool_choice`，导致上游 KV 前缀缓存整体失效，并使上游因未声明工具而把模型输出的工具调用片段原样以文本退回并 `stop`。现在 `app/config.py`、`app/core/state.py`、`config.example.json` 默认值均改为 `0`（关闭），仍保留配置项供管理员按需设为正整数开启。
+- **`prepare_request_policy` 触发 `strip_tools(request)` 时补打结构化 WARNING 日志。** 记录 `log_label`、截断 60 字符的 `conv_key`、当前计数值 `turns`、阈值 `limit`、`target_model` 与 `provider_id`，消除静默剥工具的排障盲区。
+
+### Changed
+- **设置页 schema 与文案同步。** 移除 `tool_only_limit <= 0` 的 `danger` 警告规则及对应 `settings.danger.toolOnlyLimitOff` 译文键，更新中英文 `settings.hint.toolOnlyLimit` 说明文案以匹配默认关闭语义。
+
+### Tests
+- 更新 `tests/test_settings_schema.py` 与 `tests/test_runtime_config.py`，并在 `tests/test_protocol_ingress.py` 新增默认配置 25 轮不剥工具与正整数阈值剥工具并输出 WARNING 日志的用例；全量 **1260 passed**（较 0.15.0 +2）。
+
 ## [0.15.0] - 2026-10-05
 
 深度架构审查修复批次（H-1~6 / M-1~24 / L-1~24 / R-1~7），覆盖缓存隔离、SSRF 防护、并发安全、流式协议正确性、事件循环阻塞边界、安全加固。
