@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import anyio
 from fastapi import APIRouter, HTTPException, Header, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from app.database import (
     get_providers, find_user_by_api_key,
     increment_global_stats, increment_image_generation_stats, increment_user_usage, get_db,
@@ -64,7 +64,11 @@ from app.core.model_capabilities import (
 )
 from app.services.model_registry import registry_lookup
 from app.core.tool_leak import repair_output as _repair_output_tool_leaks
-from app.core.loop_guard import build_loop_guard_hard_break_output
+from app.core.loop_guard import (
+    build_loop_guard_hard_break_error_message,
+    build_loop_guard_hard_break_output,
+    tool_choice_requires_tool,
+)
 from app.core.outcome import (
     apply_outcome_to_details,
     routing_details_from_policy,
@@ -1352,6 +1356,37 @@ def _finalize_success_details(output=None, *, policy=None, extra: dict | None = 
     return apply_outcome_to_details(details, success=True, partial_output=False)
 
 
+def _finalize_loop_guard_rejected_details(output=None, *, policy=None, extra: dict | None = None) -> dict:
+    details = _merge_request_details(
+        _output_request_details(output) if output is not None else {},
+        {"upstream_endpoint": "gateway_loop_guard"},
+        routing_details_from_policy(policy) if policy is not None else {},
+        extra,
+        {"status": "rejected"},
+    )
+    details.update(_thinking_fields_from_payload(details))
+    return apply_outcome_to_details(details, success=False, partial_output=False)
+
+
+def _loop_guard_forced_tool_choice_error_payload(endpoint: str, message: str) -> dict:
+    if endpoint == "messages":
+        return {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": message,
+            },
+        }
+    return {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": "tool_choice",
+            "code": "loop_guard_hard_break",
+        }
+    }
+
+
 async def _respond_loop_guard_hard_break(
     *,
     endpoint: str,
@@ -1367,16 +1402,73 @@ async def _respond_loop_guard_hard_break(
     previous_response_id: str | None = None,
     render_extra: dict | None = None,
 ):
-    """Synthesize a graceful finish_reason=stop response when loop_guard hits hard break."""
+    """Handle loop_guard hard break: 400 reject on forced tool_choice, synthetic stop otherwise."""
     conv_key = getattr(policy, "conv_key", "") or ""
     if conv_key:
         _tool_only_turns.reset(conv_key)
-    output = build_loop_guard_hard_break_output(policy.loop_guard)
+
+    logged_model = _target_model_for_log(
+        RouteTarget(model=model, provider_id=provider_id),
+        provider_id,
+    )
     extra = dict(_thinking_fields_from_payload(body))
     if endpoint == "responses":
         extra["responses_mode"] = "gateway_loop_guard"
+
+    raw_tool_choice = (
+        internal.tool_choice
+        if getattr(internal, "tool_choice", None) is not None
+        else (body.get("tool_choice") if isinstance(body, dict) else None)
+    )
+    if tool_choice_requires_tool(raw_tool_choice):
+        error_message = build_loop_guard_hard_break_error_message(policy.loop_guard)
+        error_payload = _loop_guard_forced_tool_choice_error_payload(endpoint, error_message)
+        reject_details = _finalize_loop_guard_rejected_details(
+            policy=policy,
+            extra={
+                **extra,
+                "http_status": 400,
+                "stream": bool(stream),
+                "loop_guard_rejected_forced_tool_choice": True,
+                "error_message": error_message,
+                "reject_reason": error_message,
+            },
+        )
+        status = reject_details.get("status", "rejected")
+        await _log_request_async(
+            username,
+            api_key_value,
+            logged_model,
+            provider_id,
+            endpoint,
+            False,
+            0,
+            requested_model,
+            details=reject_details,
+        )
+        await _record_request_log_async(
+            endpoint=endpoint,
+            username=username,
+            api_key_value=api_key_value,
+            requested_model=requested_model,
+            final_model=logged_model,
+            final_provider=provider_id,
+            request_body=body,
+            response_body=error_payload,
+            success=False,
+            status=status,
+            tokens=0,
+            usage={},
+            details=reject_details,
+            error_message=error_message,
+            stream=bool(stream),
+        )
+        await _record_success_metrics_async(username, api_key_value, 0, status)
+        return JSONResponse(status_code=400, content=error_payload)
+
+    output = build_loop_guard_hard_break_output(policy.loop_guard)
     if stream:
-        base_details = _finalize_success_details(output, policy=policy, extra=extra)
+        base_details = _finalize_loop_guard_rejected_details(output, policy=policy, extra=extra)
         return StreamingResponse(
             _stream_internal_output(
                 events=_nonstream_output_events(output),
@@ -1401,10 +1493,6 @@ async def _respond_loop_guard_hard_break(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    logged_model = _target_model_for_log(
-        RouteTarget(model=model, provider_id=provider_id),
-        provider_id,
-    )
     if endpoint == "messages":
         rendered = render_anthropic_message(output, model=model)
     elif endpoint == "responses":
@@ -1424,8 +1512,9 @@ async def _respond_loop_guard_hard_break(
     else:
         rendered = render_chat_completion(output, model=model)
 
-    success_details = _finalize_success_details(output, policy=policy, extra=extra)
-    status = success_details.get("status", "ok")
+    rejected_details = _finalize_loop_guard_rejected_details(output, policy=policy, extra=extra)
+    status = rejected_details.get("status", "rejected")
+    counters = stats_counters_for_status(status)
     tokens = output.usage.get("total_tokens", 0)
     await _log_request_async(
         username,
@@ -1433,10 +1522,10 @@ async def _respond_loop_guard_hard_break(
         logged_model,
         provider_id,
         endpoint,
-        True,
+        counters.hard_success,
         tokens,
         requested_model,
-        details=success_details,
+        details=rejected_details,
     )
     await _record_request_log_async(
         endpoint=endpoint,
@@ -1447,11 +1536,11 @@ async def _respond_loop_guard_hard_break(
         final_provider=provider_id,
         request_body=body,
         response_body=rendered,
-        success=True,
+        success=counters.hard_success,
         status=status,
         tokens=tokens,
         usage=output.usage,
-        details=success_details,
+        details=rejected_details,
     )
     await _record_success_metrics_async(username, api_key_value, tokens, status)
     return rendered

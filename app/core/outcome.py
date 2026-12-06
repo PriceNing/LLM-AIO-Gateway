@@ -5,7 +5,7 @@ Statuses:
 - degraded: request ultimately succeeded after fallback (or equivalent)
 - partial: stream failed after client-visible output started
 - fail: hard failure with no usable completion
-- rejected: auth / allow-list rejection (401/403) before upstream
+- rejected: auth / allow-list / gateway loop-guard hard-break rejection before upstream
 - cancelled: client disconnected before a complete successful response
 """
 
@@ -59,6 +59,8 @@ def resolve_request_status(
     if not success:
         if existing in ("rejected", "cancelled"):
             return existing
+        if str(d.get("loop_guard_action") or "").strip().lower() == "hard":
+            return "rejected"
         # Client disconnect with partial output still counts as cancelled.
         if existing == "partial" and bool(d.get("client_disconnected")):
             return "cancelled"
@@ -70,6 +72,8 @@ def resolve_request_status(
             return "fail"
         return "fail"
 
+    if existing == "rejected" or str(d.get("loop_guard_action") or "").strip().lower() == "hard":
+        return "rejected"
     if existing == "degraded" or is_fallback_used(d):
         return "degraded"
     if existing == "ok":

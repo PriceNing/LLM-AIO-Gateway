@@ -33,6 +33,10 @@ from typing import Any, Literal
 from app.config import get_default
 from app.core.output import InternalOutputMessage
 from app.core.types import InternalMessage, InternalPart, InternalRequest, reasoning_part, text_part
+from app.services.logger import get_logger
+
+
+_app_log = get_logger("app")
 
 
 RULE_CONSECUTIVE_TOOL_REPEAT = "consecutive_tool_repeat"
@@ -41,6 +45,14 @@ RULE_REPEATED_REASONING = "repeated_reasoning"
 
 MIN_REASONING_CHARS = 32
 STRIPPED_REASONING_PLACEHOLDER = "[duplicate reasoning omitted]"
+
+# Payloads <= 64 KiB keep exact full SHA-256 hashing so normal text/JSON/polling
+# outputs are compared verbatim; payloads > 64 KiB (e.g. multi-MB base64
+# screenshots) use deterministic bounded sampling to avoid blocking the event loop.
+LARGE_PAYLOAD_THRESHOLD = 65_536
+LARGE_PAYLOAD_SAMPLE_WINDOW = 4_096
+_LARGE_CONTAINER_SAMPLE_ITEMS = 64
+_LARGE_PARTS_LIMIT = 256
 
 _RULE_PRIORITY = {
     RULE_CONSECUTIVE_TOOL_REPEAT: 3,
@@ -144,8 +156,18 @@ def _read_int(key: str, fallback: int, *, minimum: int = 0, maximum: int = 100) 
     return max(minimum, min(maximum, value))
 
 
+def _raw_int_value(key: str) -> int | None:
+    raw = get_default(key, None)
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def load_loop_guard_config() -> LoopGuardConfig:
-    return LoopGuardConfig(
+    cfg = LoopGuardConfig(
         enabled=_read_bool("loop_guard_enabled", True),
         repeat_soft=_read_int("loop_guard_repeat_soft", 4, minimum=0, maximum=50),
         repeat_hard=_read_int("loop_guard_repeat_hard", 6, minimum=0, maximum=100),
@@ -157,6 +179,46 @@ def load_loop_guard_config() -> LoopGuardConfig:
         reasoning_hard=_read_int("loop_guard_reasoning_hard", 5, minimum=0, maximum=50),
         strip_duplicate_reasoning=_read_bool("loop_guard_strip_duplicate_reasoning", True),
     )
+
+    warnings: list[str] = []
+    for key, val in (
+        ("loop_guard_repeat_soft", cfg.repeat_soft),
+        ("loop_guard_repeat_hard", cfg.repeat_hard),
+        ("loop_guard_window_soft", cfg.window_soft),
+        ("loop_guard_window_hard", cfg.window_hard),
+        ("loop_guard_reasoning_soft", cfg.reasoning_soft),
+        ("loop_guard_reasoning_hard", cfg.reasoning_hard),
+    ):
+        if val == 1:
+            warnings.append(f"{key}=1 (non-zero threshold should be >= 2; 1 triggers on first turn)")
+    for key in ("loop_guard_window_size", "loop_guard_reasoning_window"):
+        raw_val = _raw_int_value(key)
+        if raw_val is not None and raw_val < 2:
+            warnings.append(f"{key}={raw_val} (< 2; clamped to 2)")
+    if cfg.enabled:
+        if cfg.repeat_soft > 0 and cfg.repeat_hard > 0 and cfg.repeat_soft >= cfg.repeat_hard:
+            warnings.append(
+                f"loop_guard_repeat_soft({cfg.repeat_soft}) >= loop_guard_repeat_hard({cfg.repeat_hard}) (soft rule unreachable)"
+            )
+        if cfg.window_soft > 0 and cfg.window_hard > 0 and cfg.window_soft >= cfg.window_hard:
+            warnings.append(
+                f"loop_guard_window_soft({cfg.window_soft}) >= loop_guard_window_hard({cfg.window_hard}) (soft rule unreachable)"
+            )
+        if cfg.window_soft > 0 and cfg.window_size < cfg.window_soft:
+            warnings.append(
+                f"loop_guard_window_size({cfg.window_size}) < loop_guard_window_soft({cfg.window_soft}) (window rule disabled)"
+            )
+        if cfg.reasoning_soft > 0 and cfg.reasoning_hard > 0 and cfg.reasoning_soft >= cfg.reasoning_hard:
+            warnings.append(
+                f"loop_guard_reasoning_soft({cfg.reasoning_soft}) >= loop_guard_reasoning_hard({cfg.reasoning_hard}) (soft rule unreachable)"
+            )
+        if cfg.reasoning_soft > 0 and cfg.reasoning_window < cfg.reasoning_soft:
+            warnings.append(
+                f"loop_guard_reasoning_window({cfg.reasoning_window}) < loop_guard_reasoning_soft({cfg.reasoning_soft}) (reasoning rule disabled)"
+            )
+    if warnings:
+        _app_log.warning("[loop_guard] inconsistent configuration detected: %s", "; ".join(warnings))
+    return cfg
 
 
 def _collapse_ws(text: str) -> str:
@@ -221,34 +283,241 @@ def _tool_result_is_error(part: InternalPart) -> bool:
     return bool(isinstance(part.raw, dict) and part.raw.get("is_error"))
 
 
+def _sampled_str_digest(
+    text: str,
+    *,
+    window: int = LARGE_PAYLOAD_SAMPLE_WINDOW,
+) -> str:
+    """Deterministic bounded SHA-256 over length + head/middle/tail slices."""
+    length = len(text)
+    mid_start = max(0, (length - window) // 2)
+    h = hashlib.sha256()
+    h.update(f"sampled_str:len={length}:w={window}\0".encode("ascii"))
+    h.update(text[:window].encode("utf-8", errors="replace"))
+    h.update(b"\0")
+    h.update(text[mid_start : mid_start + window].encode("utf-8", errors="replace"))
+    h.update(b"\0")
+    h.update(text[-window:].encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
+
+def _sampled_bytes_digest(
+    data: bytes | bytearray | memoryview,
+    *,
+    window: int = LARGE_PAYLOAD_SAMPLE_WINDOW,
+) -> str:
+    """Deterministic bounded SHA-256 over byte length + head/middle/tail slices."""
+    mv = memoryview(data)
+    length = len(mv)
+    mid_start = max(0, (length - window) // 2)
+    h = hashlib.sha256()
+    h.update(f"sampled_bytes:len={length}:w={window}\0".encode("ascii"))
+    h.update(mv[:window])
+    h.update(b"\0")
+    h.update(mv[mid_start : mid_start + window])
+    h.update(b"\0")
+    h.update(mv[-window:])
+    return h.hexdigest()
+
+
+def _exceeds_size_budget(obj: Any, budget: int = LARGE_PAYLOAD_THRESHOLD, *, _depth: int = 0) -> bool:
+    """Return True as soon as estimated serialized size of ``obj`` exceeds ``budget``."""
+    remaining = budget
+    stack: list[tuple[Any, int]] = [(obj, _depth)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 16:
+            return True
+        if isinstance(cur, str):
+            remaining -= len(cur) + 2
+        elif isinstance(cur, (bytes, bytearray, memoryview)):
+            remaining -= len(cur) + 4
+        elif isinstance(cur, dict):
+            if len(cur) > 2048:
+                return True
+            remaining -= len(cur) * 4 + 2
+            if remaining < 0:
+                return True
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    remaining -= len(k)
+                    if remaining < 0:
+                        return True
+                stack.append((v, depth + 1))
+        elif isinstance(cur, (list, tuple)):
+            if len(cur) > 4096:
+                return True
+            remaining -= len(cur) * 2 + 2
+            if remaining < 0:
+                return True
+            for item in cur:
+                stack.append((item, depth + 1))
+        elif cur is None or isinstance(cur, (bool, int, float)):
+            remaining -= 8
+        else:
+            # Unknown object: avoid calling unbounded str() before checking.
+            return True
+        if remaining < 0:
+            return True
+    return False
+
+
+def _update_hash_bounded_value(h: "hashlib._Hash", obj: Any, *, depth: int = 0) -> None:
+    """Incrementally hash arbitrarily large nested structures in bounded time."""
+    if depth > 8:
+        h.update(f"depth:{type(obj).__name__}".encode("ascii"))
+        return
+    if obj is None:
+        h.update(b"null")
+    elif isinstance(obj, bool):
+        h.update(b"true" if obj else b"false")
+    elif isinstance(obj, (int, float)):
+        h.update(f"num:{obj!r}".encode("ascii", errors="replace"))
+    elif isinstance(obj, str):
+        if len(obj) <= LARGE_PAYLOAD_THRESHOLD:
+            h.update(b"str:")
+            h.update(obj.encode("utf-8", errors="replace"))
+        else:
+            h.update(f"sstr:{_sampled_str_digest(obj)}".encode("ascii"))
+    elif isinstance(obj, (bytes, bytearray, memoryview)):
+        if len(obj) <= LARGE_PAYLOAD_THRESHOLD:
+            h.update(f"bytes:{len(obj)}:".encode("ascii"))
+            h.update(obj)
+        else:
+            h.update(f"sbytes:{_sampled_bytes_digest(obj)}".encode("ascii"))
+    elif isinstance(obj, dict):
+        keys = sorted(obj.keys(), key=lambda k: str(k))
+        n = len(keys)
+        h.update(f"dict:{n}:".encode("ascii"))
+        if n <= _LARGE_CONTAINER_SAMPLE_ITEMS:
+            sampled_keys = keys
+        else:
+            half = _LARGE_CONTAINER_SAMPLE_ITEMS // 3
+            mid = (n - half) // 2
+            sampled_keys = keys[:half] + keys[mid : mid + half] + keys[-half:]
+        for k in sampled_keys:
+            ks = str(k)
+            if len(ks) <= LARGE_PAYLOAD_THRESHOLD:
+                h.update(ks.encode("utf-8", errors="replace"))
+            else:
+                h.update(f"sstr:{_sampled_str_digest(ks)}".encode("ascii"))
+            h.update(b"=")
+            _update_hash_bounded_value(h, obj[k], depth=depth + 1)
+            h.update(b";")
+    elif isinstance(obj, (list, tuple)):
+        n = len(obj)
+        h.update(f"list:{n}:".encode("ascii"))
+        if n <= _LARGE_CONTAINER_SAMPLE_ITEMS:
+            sampled_items = obj
+        else:
+            half = _LARGE_CONTAINER_SAMPLE_ITEMS // 3
+            mid = (n - half) // 2
+            sampled_items = list(obj[:half]) + list(obj[mid : mid + half]) + list(obj[-half:])
+        for item in sampled_items:
+            _update_hash_bounded_value(h, item, depth=depth + 1)
+            h.update(b",")
+    else:
+        raw_repr = repr(obj)
+        if len(raw_repr) <= LARGE_PAYLOAD_THRESHOLD:
+            h.update(raw_repr.encode("utf-8", errors="replace"))
+        else:
+            h.update(f"srepr:{_sampled_str_digest(raw_repr)}".encode("ascii"))
+
+
+def _hash_structured_bounded(obj: Any) -> str:
+    """Exact JSON serialization for <=64KB payloads; bounded sampled hash for >64KB."""
+    if not _exceeds_size_budget(obj, LARGE_PAYLOAD_THRESHOLD):
+        return json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+    h = hashlib.sha256()
+    h.update(b"sampled_obj\0")
+    _update_hash_bounded_value(h, obj)
+    return f"sampled:{h.hexdigest()}"
+
+
 def _hash_tool_result(part: InternalPart) -> str:
     # Keep digits, timestamps, counters, and error flags verbatim (only normalize
     # CRLF/outer whitespace) so legitimate polling commands whose output changes
-    # hash differently every turn.
-    chunks = [f"err:{int(_tool_result_is_error(part))}"]
-    for sub in part.parts or []:
+    # hash differently every turn. Payloads <= 64 KiB preserve exact SHA-256
+    # semantics; payloads > 64 KiB use deterministic bounded sampling.
+    hasher = hashlib.sha256()
+    first_chunk = True
+
+    def _feed_chunk(chunk: str) -> None:
+        nonlocal first_chunk
+        if not first_chunk:
+            hasher.update(b"\0")
+        first_chunk = False
+        hasher.update(chunk.encode("utf-8", errors="replace"))
+
+    _feed_chunk(f"err:{int(_tool_result_is_error(part))}")
+
+    sub_parts = part.parts or []
+    if len(sub_parts) > _LARGE_PARTS_LIMIT:
+        half = _LARGE_PARTS_LIMIT // 3
+        mid = (len(sub_parts) - half) // 2
+        _feed_chunk(f"parts_count:{len(sub_parts)}")
+        iter_parts = list(sub_parts[:half]) + list(sub_parts[mid : mid + half]) + list(sub_parts[-half:])
+    else:
+        iter_parts = sub_parts
+
+    for sub in iter_parts:
         if sub.kind == "text":
-            norm_text = (sub.text or "").replace("\r\n", "\n").strip()
-            chunks.append(f"t:{norm_text}")
+            raw_text = sub.text or ""
+            if len(raw_text) <= LARGE_PAYLOAD_THRESHOLD:
+                norm_text = raw_text.replace("\r\n", "\n").strip()
+                _feed_chunk(f"t:{norm_text}")
+            else:
+                _feed_chunk(f"t_sampled:{_sampled_str_digest(raw_text)}")
         elif sub.kind == "image":
             src = sub.source or {}
             kind = src.get("kind") or ""
             media = src.get("media_type") or ""
-            if src.get("url"):
-                img_ref = f"url:{src['url']}"
-            elif src.get("data"):
-                data_hash = hashlib.sha256(str(src["data"]).encode("utf-8", errors="replace")).hexdigest()
-                img_ref = f"b64:{data_hash}"
-            elif src.get("file_id"):
-                img_ref = f"fid:{src['file_id']}"
+            url = src.get("url")
+            data = src.get("data")
+            file_id = src.get("file_id")
+            if url:
+                if isinstance(url, str) and len(url) <= LARGE_PAYLOAD_THRESHOLD:
+                    img_ref = f"url:{url}"
+                elif isinstance(url, str):
+                    img_ref = f"url_sampled:{_sampled_str_digest(url)}"
+                else:
+                    img_ref = f"url_obj:{_hash_structured_bounded(url)}"
+            elif data:
+                if isinstance(data, str):
+                    if len(data) <= LARGE_PAYLOAD_THRESHOLD:
+                        data_hash = hashlib.sha256(data.encode("utf-8", errors="replace")).hexdigest()
+                        img_ref = f"b64:{data_hash}"
+                    else:
+                        img_ref = f"b64_sampled:{_sampled_str_digest(data)}"
+                elif isinstance(data, (bytes, bytearray, memoryview)):
+                    if len(data) <= LARGE_PAYLOAD_THRESHOLD:
+                        data_hash = hashlib.sha256(data).hexdigest()
+                        img_ref = f"b64_bytes:{data_hash}"
+                    else:
+                        img_ref = f"b64_bytes_sampled:{_sampled_bytes_digest(data)}"
+                else:
+                    img_ref = f"b64_obj:{_hash_structured_bounded(data)}"
+            elif file_id:
+                if isinstance(file_id, str) and len(file_id) <= LARGE_PAYLOAD_THRESHOLD:
+                    img_ref = f"fid:{file_id}"
+                elif isinstance(file_id, str):
+                    img_ref = f"fid_sampled:{_sampled_str_digest(file_id)}"
+                else:
+                    img_ref = f"fid_obj:{_hash_structured_bounded(file_id)}"
             else:
-                img_ref = json.dumps(src, sort_keys=True, ensure_ascii=False, default=str)
-            chunks.append(f"i:{kind}:{media}:{img_ref}")
+                img_ref = _hash_structured_bounded(src)
+            _feed_chunk(f"i:{kind}:{media}:{img_ref}")
         else:
-            chunks.append(f"u:{sub.kind}:{json.dumps(sub.raw, sort_keys=True, ensure_ascii=False, default=str)}")
+            _feed_chunk(f"u:{sub.kind}:{_hash_structured_bounded(sub.raw)}")
+
     if not part.parts and part.text:
-        chunks.append(f"t:{part.text.replace(chr(13) + chr(10), chr(10)).strip()}")
-    return hashlib.sha256("\0".join(chunks).encode("utf-8", errors="replace")).hexdigest()
+        raw_text = part.text
+        if len(raw_text) <= LARGE_PAYLOAD_THRESHOLD:
+            _feed_chunk(f"t:{raw_text.replace(chr(13) + chr(10), chr(10)).strip()}")
+        else:
+            _feed_chunk(f"t_sampled:{_sampled_str_digest(raw_text)}")
+
+    return hasher.hexdigest()
 
 
 def _hash_reasoning_text(text: str) -> str:
@@ -752,6 +1021,58 @@ def apply_native_responses_soft_correction(request: InternalRequest, decision: L
     else:
         request.metadata["responses_native"] = {"request_body": copied_body}
     return True
+
+
+def tool_choice_requires_tool(tool_choice: Any) -> bool:
+    """Return True when the client's ``tool_choice`` contractually forces a tool call.
+
+    Handles OpenAI Chat, Anthropic Messages, and OpenAI Responses IR shapes:
+    - Non-forcing: ``None``, ``"auto"``, ``"none"``, ``{"type": "auto"}``,
+      ``{"type": "none"}``, ``{"type": "allowed_tools", "mode": "auto", ...}``.
+    - Forcing: ``"required"``, ``{"type": "required"}``, ``{"type": "any"}``,
+      ``{"type": "function", ...}``, ``{"type": "tool", ...}``, legacy
+      ``{"function": {"name": ...}}``, ``{"type": "allowed_tools", "mode": "required", ...}``,
+      and Responses hosted/custom forced tool objects (e.g. ``custom``/``mcp``/``file_search``).
+    """
+    if tool_choice is None:
+        return False
+    if isinstance(tool_choice, str):
+        return tool_choice.strip().lower() in ("required", "any")
+    if not isinstance(tool_choice, dict):
+        return False
+
+    raw_type = tool_choice.get("type")
+    if raw_type is None:
+        fn = tool_choice.get("function")
+        return bool((isinstance(fn, dict) and fn.get("name")) or tool_choice.get("name"))
+
+    tc_type = str(raw_type).strip().lower()
+    if tc_type in ("", "auto", "none"):
+        return False
+    if tc_type in ("required", "any", "function", "tool"):
+        return True
+    if tc_type == "allowed_tools":
+        mode = tool_choice.get("mode")
+        if mode is None and isinstance(tool_choice.get("allowed_tools"), dict):
+            mode = tool_choice["allowed_tools"].get("mode")
+        return str(mode or "").strip().lower() == "required"
+    # Responses API typed tool choices (custom, mcp, file_search, web_search_preview,
+    # image_generation, code_interpreter, etc.) explicitly force invoking that tool.
+    return True
+
+
+def build_loop_guard_hard_break_error_message(decision: LoopGuardDecision) -> str:
+    """Build a clear non-retryable 4xx error message when forced tool_choice blocks text fallback."""
+    label_en = _RULE_LABELS_EN.get(decision.rule, decision.rule)
+    window_note = f" within window={decision.window}" if decision.window > 0 else ""
+    tool_note = f" on tool '{decision.tool_name}'" if decision.tool_name else ""
+    return (
+        f"[Gateway Loop Guard] Hard circuit-break triggered ({decision.rule}: {label_en}; "
+        f"count={decision.count} >= threshold={decision.threshold}{window_note}{tool_note}). "
+        "Request rejected with 400 because tool_choice requires a tool call, so a plain-text "
+        "stop response would violate the caller's tool_choice contract. Change strategy, relax "
+        "tool_choice, or intervene instead of retrying the same loop."
+    )
 
 
 def build_loop_guard_hard_break_output(decision: LoopGuardDecision) -> InternalOutputMessage:

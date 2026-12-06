@@ -191,6 +191,24 @@ _META: dict[str, dict] = {
 
 _DEFAULT_GROUP = "maintenance"
 
+# 0 表示关闭该级阈值；非零阈值必须 >= 2，否则 1 会在首次调用即触发软纠偏或硬熔断。
+_LOOP_GUARD_THRESHOLD_KEYS = frozenset({
+    "loop_guard_repeat_soft",
+    "loop_guard_repeat_hard",
+    "loop_guard_window_soft",
+    "loop_guard_window_hard",
+    "loop_guard_reasoning_soft",
+    "loop_guard_reasoning_hard",
+})
+_LOOP_GUARD_NUMERIC_KEYS = _LOOP_GUARD_THRESHOLD_KEYS | frozenset({
+    "loop_guard_window_size",
+    "loop_guard_reasoning_window",
+})
+_LOOP_GUARD_ALL_KEYS = _LOOP_GUARD_NUMERIC_KEYS | frozenset({
+    "loop_guard_enabled",
+    "loop_guard_strip_duplicate_reasoning",
+})
+
 # 顶层（非 defaults）配置：只读展示，改动需要重启。lifespan 里 init_db / init_logging
 # 只跑一次，热改这些键只会制造"文件与运行时不一致"。
 RESTART_REQUIRED_TOP_LEVEL = (
@@ -341,6 +359,8 @@ def validate(key: str, value: Any) -> Any:
             raise SettingsValidationError(f"{key}: 不得小于 {low}")
         if high is not None and number > high:
             raise SettingsValidationError(f"{key}: 不得大于 {high}")
+        if key in _LOOP_GUARD_THRESHOLD_KEYS and number == 1:
+            raise SettingsValidationError(f"{key}: 取值必须为 0（关闭）或不小于 2")
         return number
 
     if kind == "string":
@@ -384,8 +404,83 @@ def validate(key: str, value: Any) -> Any:
     return value
 
 
-def validate_values(values: dict) -> dict:
-    """整批校验：全部合法才返回，任何一条失败都抛出聚合错误（不做半批写入）。"""
+def _effective_int(merged: dict, key: str, fallback: int) -> int:
+    raw = merged.get(key, fallback)
+    if isinstance(raw, bool):
+        return fallback
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def validate_cross_field_values(normalized: dict, *, current: dict | None = None) -> None:
+    """校验合并当前生效默认值后的跨字段一致性。
+
+    仅当本次提交涉及相关配置键时触发，避免磁盘上存在手工改坏的其他键时
+    阻塞管理员修改无关配置（或关闭 ``loop_guard_enabled``）。
+    """
+    if not normalized:
+        return
+    touches_loop_guard = (
+        any(key in _LOOP_GUARD_NUMERIC_KEYS for key in normalized)
+        or normalized.get("loop_guard_enabled") is True
+    )
+    if not touches_loop_guard:
+        return
+
+    defaults = _defaults()
+    merged = dict(defaults)
+    if isinstance(current, dict):
+        merged.update(current)
+    merged.update(normalized)
+
+    errors: list[str] = []
+    for key in sorted(_LOOP_GUARD_THRESHOLD_KEYS):
+        val = _effective_int(merged, key, int(defaults[key]))
+        if val == 1:
+            errors.append(f"{key}: 取值必须为 0（关闭）或不小于 2")
+    for key in ("loop_guard_window_size", "loop_guard_reasoning_window"):
+        val = _effective_int(merged, key, int(defaults[key]))
+        if val < 2:
+            errors.append(f"{key}: 不得小于 2")
+
+    repeat_soft = _effective_int(merged, "loop_guard_repeat_soft", int(defaults["loop_guard_repeat_soft"]))
+    repeat_hard = _effective_int(merged, "loop_guard_repeat_hard", int(defaults["loop_guard_repeat_hard"]))
+    window_size = _effective_int(merged, "loop_guard_window_size", int(defaults["loop_guard_window_size"]))
+    window_soft = _effective_int(merged, "loop_guard_window_soft", int(defaults["loop_guard_window_soft"]))
+    window_hard = _effective_int(merged, "loop_guard_window_hard", int(defaults["loop_guard_window_hard"]))
+    reasoning_window = _effective_int(merged, "loop_guard_reasoning_window", int(defaults["loop_guard_reasoning_window"]))
+    reasoning_soft = _effective_int(merged, "loop_guard_reasoning_soft", int(defaults["loop_guard_reasoning_soft"]))
+    reasoning_hard = _effective_int(merged, "loop_guard_reasoning_hard", int(defaults["loop_guard_reasoning_hard"]))
+
+    if repeat_soft > 0 and repeat_hard > 0 and repeat_soft >= repeat_hard:
+        errors.append(
+            f"loop_guard_repeat_hard ({repeat_hard}) 必须大于 loop_guard_repeat_soft ({repeat_soft})（若仅需硬熔断请将软阈值设为 0）"
+        )
+    if window_soft > 0 and window_hard > 0 and window_soft >= window_hard:
+        errors.append(
+            f"loop_guard_window_hard ({window_hard}) 必须大于 loop_guard_window_soft ({window_soft})（若仅需硬熔断请将软阈值设为 0）"
+        )
+    if window_soft > 0 and window_size < window_soft:
+        errors.append(
+            f"loop_guard_window_size ({window_size}) 不得小于 loop_guard_window_soft ({window_soft})"
+        )
+    if reasoning_soft > 0 and reasoning_hard > 0 and reasoning_soft >= reasoning_hard:
+        errors.append(
+            f"loop_guard_reasoning_hard ({reasoning_hard}) 必须大于 loop_guard_reasoning_soft ({reasoning_soft})（若仅需硬熔断请将软阈值设为 0）"
+        )
+    if reasoning_soft > 0 and reasoning_window < reasoning_soft:
+        errors.append(
+            f"loop_guard_reasoning_window ({reasoning_window}) 不得小于 loop_guard_reasoning_soft ({reasoning_soft})"
+        )
+
+    if errors:
+        raise SettingsValidationError("；".join(errors))
+
+
+def validate_values(values: dict, *, current: dict | None = None) -> dict:
+    """整批校验：全部合法（含跨键一致性）才返回，任何一条失败都抛出聚合错误。"""
     if not isinstance(values, dict):
         raise SettingsValidationError("values 必须是 JSON 对象")
     normalized: dict[str, Any] = {}
@@ -397,6 +492,7 @@ def validate_values(values: dict) -> dict:
             errors.append(str(exc))
     if errors:
         raise SettingsValidationError("；".join(errors))
+    validate_cross_field_values(normalized, current=current)
     return normalized
 
 

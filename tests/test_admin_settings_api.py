@@ -322,3 +322,68 @@ def test_put_empty_redaction_list_requires_confirmation(admin_api):
                            json={"values": {"request_log_redact_fields": []}, "confirmDanger": True})
     assert confirmed.status_code == 200
     assert _disk_defaults(admin_api["path"]) == {"request_log_redact_fields": []}
+
+
+def test_put_and_import_enforce_loop_guard_cross_field_validation(admin_api):
+    # Threshold 1 is rejected (0 disables; non-zero must be >= 2)
+    r1 = client.put("/admin/settings", headers=admin_api["headers"],
+                    json={"values": {"loop_guard_repeat_hard": 1}})
+    assert r1.status_code == 400
+    assert "loop_guard_repeat_hard" in r1.json()["detail"]
+
+    # Partial PATCH creating window_size < default window_soft (4) is rejected
+    r2 = client.put("/admin/settings", headers=admin_api["headers"],
+                    json={"values": {"loop_guard_window_size": 2}})
+    assert r2.status_code == 400
+    assert "loop_guard_window_size" in r2.json()["detail"]
+
+    # Soft >= hard inversion is rejected
+    r3 = client.put("/admin/settings", headers=admin_api["headers"],
+                    json={"values": {"loop_guard_repeat_soft": 8, "loop_guard_repeat_hard": 3}})
+    assert r3.status_code == 400
+    assert "loop_guard_repeat_hard" in r3.json()["detail"]
+
+    # Valid multi-key update succeeds
+    r4 = client.put("/admin/settings", headers=admin_api["headers"],
+                    json={"values": {"loop_guard_repeat_soft": 8, "loop_guard_repeat_hard": 10}})
+    assert r4.status_code == 200
+    assert _disk_defaults(admin_api["path"])["loop_guard_repeat_hard"] == 10
+
+    # Partial PATCH validates against live effective defaults (repeat_hard=10)
+    r5 = client.put("/admin/settings", headers=admin_api["headers"],
+                    json={"values": {"loop_guard_repeat_soft": 9}})
+    assert r5.status_code == 200
+    assert _disk_defaults(admin_api["path"])["loop_guard_repeat_soft"] == 9
+
+    # Import with contradictory loop_guard values rejects loop_guard keys but keeps valid unrelated keys
+    imp_bad = client.post("/admin/config/import", headers=admin_api["headers"], json={
+        "mode": "replace",
+        "providers": [],
+        "settings": {
+            "max_tokens": 4096,
+            "loop_guard_window_size": 2,
+            "loop_guard_window_soft": 4,
+        },
+    })
+    assert imp_bad.status_code == 200
+    assert imp_bad.json()["status"] == "partial"
+    assert any("loop_guard_window_size" in err for err in imp_bad.json()["errors"])
+    assert _disk_defaults(admin_api["path"])["max_tokens"] == 4096
+    assert "loop_guard_window_size" not in _disk_defaults(admin_api["path"])
+
+    # Import with valid multi-key loop_guard pair succeeds
+    imp_ok = client.post("/admin/config/import", headers=admin_api["headers"], json={
+        "mode": "replace",
+        "providers": [],
+        "settings": {
+            "loop_guard_window_size": 6,
+            "loop_guard_window_soft": 3,
+            "loop_guard_window_hard": 5,
+        },
+    })
+    assert imp_ok.status_code == 200
+    assert imp_ok.json()["status"] == "ok"
+    saved = _disk_defaults(admin_api["path"])
+    assert saved["loop_guard_window_size"] == 6
+    assert saved["loop_guard_window_soft"] == 3
+    assert saved["loop_guard_window_hard"] == 5

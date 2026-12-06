@@ -61,3 +61,15 @@ def test_rejected_and_cancelled_outcomes():
     assert stats_counters_for_status("cancelled") == (False, False, False, True)
     assert stats_counters_for_status("ok") == (True, False, False, False)
     assert stats_counters_for_status("degraded") == (True, True, False, False)
+
+
+def test_loop_guard_hard_break_resolves_to_rejected_even_with_success_true():
+    details = {"loop_guard_action": "hard", "upstream_endpoint": "gateway_loop_guard"}
+    assert resolve_request_status(success=True, details=details) == "rejected"
+    assert resolve_request_status(success=False, details=details) == "rejected"
+    assert resolve_request_status(success=True, details={"status": "rejected"}) == "rejected"
+    finalized = apply_outcome_to_details(details, success=True)
+    assert finalized["status"] == "rejected"
+    counters = stats_counters_for_status(finalized["status"])
+    assert counters.hard_success is False
+    assert counters.rejected is True

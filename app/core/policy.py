@@ -733,7 +733,11 @@ async def prepare_request_policy(
     if apply_loop_guard:
         lg_config = load_loop_guard_config()
         if apply_ir_transforms:
-            if not request.metadata.get("loop_guard_applied_ir"):
+            if request.metadata.get("loop_guard_applied_ir"):
+                cached_decision = request.metadata.get("loop_guard_decision")
+                if isinstance(cached_decision, LoopGuardDecision):
+                    loop_guard = cached_decision
+            else:
                 loop_guard = evaluate_loop_guard(
                     request.messages,
                     config=lg_config,
@@ -742,14 +746,24 @@ async def prepare_request_policy(
                 if loop_guard.action == "soft":
                     apply_loop_guard_soft_correction(request, loop_guard, config=lg_config)
                     request.metadata["loop_guard_applied_ir"] = True
+                if loop_guard.action != "none":
+                    request.metadata["loop_guard_decision"] = loop_guard
         else:
-            loop_guard = evaluate_loop_guard(
-                request.messages,
-                config=lg_config,
-                tool_reasoning_map=tool_map,
-            )
-            if loop_guard.action == "soft":
-                apply_native_responses_soft_correction(request, loop_guard)
+            if request.metadata.get("loop_guard_applied_native"):
+                cached_decision = request.metadata.get("loop_guard_decision")
+                if isinstance(cached_decision, LoopGuardDecision):
+                    loop_guard = cached_decision
+            else:
+                loop_guard = evaluate_loop_guard(
+                    request.messages,
+                    config=lg_config,
+                    tool_reasoning_map=tool_map,
+                )
+                if loop_guard.action == "soft":
+                    apply_native_responses_soft_correction(request, loop_guard)
+                    request.metadata["loop_guard_applied_native"] = True
+                if loop_guard.action != "none":
+                    request.metadata["loop_guard_decision"] = loop_guard
 
         if loop_guard.action in ("soft", "hard") and not request.metadata.get("loop_guard_logged"):
             request.metadata["loop_guard_logged"] = True

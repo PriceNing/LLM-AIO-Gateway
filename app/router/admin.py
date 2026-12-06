@@ -1506,12 +1506,14 @@ async def update_settings(payload: dict, authorization: Optional[str] = Header(N
     values = payload.get("values") if isinstance(payload, dict) else None
     if not isinstance(values, dict) or not values:
         raise HTTPException(status_code=400, detail="values 必须是非空 JSON 对象")
+    cfg = get_config()
+    before = dict(cfg.config.get("defaults") or {})
     try:
-        normalized = settings_schema.validate_values(values)
+        normalized = settings_schema.validate_values(values, current=before)
     except settings_schema.SettingsValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    # 风险判定在服务端重做一遗，不信任界面：界面可以绕过，规则只有一份。
+    # 风险判定在服务端重做一遍，不信任界面：界面可以绕过，规则只有一份。
     dangers = [
         f"{key}={value}"
         for key, value in normalized.items()
@@ -1525,8 +1527,6 @@ async def update_settings(payload: dict, authorization: Optional[str] = Header(N
             detail="以下取值会放宽限制或关闭保护，需勾选确认后重试：" + "、".join(dangers),
         )
 
-    cfg = get_config()
-    before = dict(cfg.config.get("defaults") or {})
     _patch_config_defaults(cfg, normalized)
     applied = apply_runtime_config()
     _audit_settings(username, "ui", before, normalized)
@@ -1798,16 +1798,27 @@ def _import_settings(payload: dict, mode: str, username: str) -> dict:
     # 关掉 payload 脱敏或放宽 SSRF 边界，界面那条确认线就成了可绕过的摆设。
     confirmed = payload.get("confirmDanger") is True
     for key, value in raw.items():
+        key_str = str(key)
         try:
-            checked = settings_schema.validate_values({str(key): value})
+            checked_val = settings_schema.validate(key_str, value)
         except settings_schema.SettingsValidationError as exc:
             errors.append(str(exc))
             continue
-        danger = settings_schema.danger_for(str(key), value)
+        danger = settings_schema.danger_for(key_str, checked_val)
         if danger and not confirmed:
             errors.append(f"{key}: 该取值会放宽限制或关闭保护，导入已拒绕（需 confirmDanger）")
             continue
-        normalized.update(checked)
+        normalized[key_str] = checked_val
+    if normalized:
+        cfg = get_config()
+        before = dict(cfg.config.get("defaults") or {})
+        try:
+            settings_schema.validate_cross_field_values(normalized, current=before)
+        except settings_schema.SettingsValidationError as exc:
+            errors.append(str(exc))
+            for key_str in list(normalized):
+                if key_str.startswith("loop_guard_"):
+                    normalized.pop(key_str, None)
     if normalized:
         cfg = get_config()
         before = dict(cfg.config.get("defaults") or {})

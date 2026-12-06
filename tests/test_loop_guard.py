@@ -1,6 +1,7 @@
 """Tests for the stateless cross-turn loop guard (Rules 1-3, soft/hard, endpoints, schema)."""
 
 import json
+import time
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ from app.adapters.responses import native_responses_body
 from app.config import default_config, load_config
 from app.core import loop_guard as loop_guard_mod
 from app.core.loop_guard import (
+    LARGE_PAYLOAD_THRESHOLD,
     RULE_CONSECUTIVE_TOOL_REPEAT,
     RULE_OSCILLATING_TOOL_LOOP,
     RULE_REPEATED_REASONING,
@@ -18,7 +20,10 @@ from app.core.loop_guard import (
     apply_loop_guard_soft_correction,
     build_loop_guard_hard_break_output,
     evaluate_loop_guard,
+    load_loop_guard_config,
+    tool_choice_requires_tool,
 )
+from app.core.outcome import routing_details_from_policy
 from app.core.output import InternalOutputEvent, InternalOutputMessage
 from app.core import policy as policy_mod
 from app.core.policy import (
@@ -27,8 +32,13 @@ from app.core.policy import (
     inject_reasoning_content,
     prepare_request_policy,
 )
-from app.core.settings_schema import SettingsValidationError, schema, validate
-from app.core.state import conversation_cache_key, reasoning_context, remember_reasoning_content
+from app.core.settings_schema import SettingsValidationError, schema, validate, validate_values
+from app.core.state import (
+    conversation_cache_key,
+    reasoning_context,
+    remember_reasoning_content,
+    tool_only_turns,
+)
 from app.services.responses_capability import (
     RESPONSES_CAPABILITY_PROBE_MARKER,
     responses_capability_expiry,
@@ -37,15 +47,18 @@ from app.core.types import (
     InternalMessage,
     InternalRequest,
     InternalTool,
+    image_part,
     reasoning_part,
     text_part,
     tool_call_part,
     tool_result_part,
+    unknown_part,
 )
 from app.database import (
     add_provider,
     add_user,
     add_user_api_key,
+    get_global_stats,
     init_db,
     list_request_logs,
     set_model_responses_capability,
@@ -424,10 +437,14 @@ def test_chat_completions_hard_break_end_to_end(monkeypatch, stream):
     logs = list_request_logs(limit=5)
     assert logs
     details = logs[0]["details"]
-    assert logs[0]["status"] == "ok"
+    assert logs[0]["status"] == "rejected"
     assert details["loop_guard_action"] == "hard"
     assert details["loop_guard_rule"] == RULE_CONSECUTIVE_TOOL_REPEAT
     assert details["upstream_endpoint"] == "gateway_loop_guard"
+    stats = get_global_stats()
+    assert int(stats.get("total_calls", 0) or 0) == 1
+    assert int(stats.get("rejected_calls", 0) or 0) == 1
+    assert int(stats.get("failed_calls", 0) or 0) == 1
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1018,3 +1035,549 @@ async def test_p0_2_rule3_soft_correction_strips_only_matching_hash_and_keeps_th
     assert apply_loop_guard_soft_correction(text_req, text_dec) == 3
     text_oai = ir_to_openai_messages(text_req.messages)
     assert all("reasoning_content" not in m for m in text_oai if m["role"] == "assistant")
+
+
+# ---------------------------------------------------------------------------
+# P1-1: Bounded sampled hashing for large tool_result payloads (>64KB)
+# ---------------------------------------------------------------------------
+
+def test_p1_1_large_payload_performance_and_sampling_sensitivity():
+    # 12 turns x 12MB base64 screenshots must complete well under 50ms.
+    base_12mb = "A" * (12 * 1024 * 1024)
+    msgs = [InternalMessage(role="user", parts=[text_part("Inspect desktop screenshots")])]
+    for i in range(12):
+        args = {"step": i}
+        msgs.append(InternalMessage(
+            role="assistant",
+            parts=[tool_call_part(f"sc_{i}", "screenshot", args, raw_arguments=json.dumps(args))],
+        ))
+        msgs.append(InternalMessage(
+            role="tool",
+            parts=[tool_result_part(f"sc_{i}", [image_part({"kind": "base64", "media_type": "image/png", "data": base_12mb})])],
+        ))
+
+    t0 = time.perf_counter()
+    decision = evaluate_loop_guard(msgs)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert decision.action == "none"
+    assert elapsed_ms < 50.0, f"evaluate_loop_guard took {elapsed_ms:.2f}ms for 12x12MB screenshots"
+
+    # Sensitivity checks for >64KB payloads (image base64 data, data-URI url, text, unknown raw)
+    size = 128 * 1024
+    orig = "X" * size
+    diff_head = "Y" + orig[1:]
+    diff_mid = orig[: size // 2] + "Z" + orig[size // 2 + 1 :]
+    diff_tail = orig[:-1] + "W"
+    diff_len = orig + "X"
+
+    def _img_hash(data: str, media: str = "image/png") -> str:
+        return loop_guard_mod._hash_tool_result(
+            tool_result_part("c1", [image_part({"kind": "base64", "media_type": media, "data": data})])
+        )
+
+    h_orig = _img_hash(orig)
+    assert h_orig == _img_hash(orig)
+    assert h_orig != _img_hash(diff_head)
+    assert h_orig != _img_hash(diff_mid)
+    assert h_orig != _img_hash(diff_tail)
+    assert h_orig != _img_hash(diff_len)
+    assert h_orig != _img_hash(orig, media="image/jpeg")
+
+    def _text_hash(text: str) -> str:
+        return loop_guard_mod._hash_tool_result(tool_result_part("c1", [text_part(text)]))
+
+    th_orig = _text_hash(orig)
+    assert th_orig == _text_hash(orig)
+    assert th_orig != _text_hash(diff_head)
+    assert th_orig != _text_hash(diff_mid)
+    assert th_orig != _text_hash(diff_tail)
+    assert th_orig != _text_hash(diff_len)
+
+    # Data-URI URL and unknown raw dict >64KB
+    uh_orig = loop_guard_mod._hash_tool_result(
+        tool_result_part("c1", [image_part({"kind": "url", "media_type": "image/png", "url": "data:image/png;base64," + orig})])
+    )
+    uh_tail = loop_guard_mod._hash_tool_result(
+        tool_result_part("c1", [image_part({"kind": "url", "media_type": "image/png", "url": "data:image/png;base64," + diff_tail})])
+    )
+    assert uh_orig != uh_tail
+
+    raw_orig = loop_guard_mod._hash_tool_result(
+        tool_result_part("c1", [unknown_part({"blob": orig, "meta": 1})])
+    )
+    raw_mid = loop_guard_mod._hash_tool_result(
+        tool_result_part("c1", [unknown_part({"blob": diff_mid, "meta": 1})])
+    )
+    assert raw_orig == loop_guard_mod._hash_tool_result(
+        tool_result_part("c1", [unknown_part({"meta": 1, "blob": orig})])
+    )
+    assert raw_orig != raw_mid
+
+    # Small/medium payloads (<= 64KB) keep 100% exact full SHA-256 sensitivity at any offset.
+    medium = "M" * LARGE_PAYLOAD_THRESHOLD
+    medium_1byte = medium[:20000] + "Q" + medium[20001:]
+    assert _text_hash(medium) != _text_hash(medium_1byte)
+
+    # Repeated identical >64KB screenshot tool results still trigger loop guard normally.
+    loop_msgs = [InternalMessage(role="user", parts=[text_part("Keep looking")])]
+    for i in range(4):
+        loop_msgs.append(InternalMessage(
+            role="assistant",
+            parts=[tool_call_part(f"lc_{i}", "screenshot", {}, raw_arguments="{}")],
+        ))
+        loop_msgs.append(InternalMessage(
+            role="tool",
+            parts=[tool_result_part(f"lc_{i}", [image_part({"kind": "base64", "media_type": "image/png", "data": orig})])],
+        ))
+    assert evaluate_loop_guard(loop_msgs).action == "soft"
+
+
+# ---------------------------------------------------------------------------
+# P1-2: settings_schema cross-field validation & load_loop_guard_config warnings
+# ---------------------------------------------------------------------------
+
+def test_p1_2_settings_schema_rejects_one_and_cross_field_conflicts():
+    # Non-zero thresholds must be >= 2; 0 disables; 1 is rejected.
+    for key in (
+        "loop_guard_repeat_soft",
+        "loop_guard_repeat_hard",
+        "loop_guard_window_soft",
+        "loop_guard_window_hard",
+        "loop_guard_reasoning_soft",
+        "loop_guard_reasoning_hard",
+    ):
+        assert validate(key, 0) == 0
+        assert validate(key, 2) == 2
+        with pytest.raises(SettingsValidationError):
+            validate(key, 1)
+
+    # Window smaller than soft threshold -> rejected
+    with pytest.raises(SettingsValidationError, match="loop_guard_window_size"):
+        validate_values({"loop_guard_window_size": 2, "loop_guard_window_soft": 4})
+    with pytest.raises(SettingsValidationError, match="loop_guard_window_size"):
+        validate_values({"loop_guard_window_size": 2})  # against default window_soft=4
+    with pytest.raises(SettingsValidationError, match="loop_guard_reasoning_window"):
+        validate_values({"loop_guard_reasoning_window": 2, "loop_guard_reasoning_soft": 3})
+
+    # Soft > hard or soft == hard (>0) -> rejected
+    with pytest.raises(SettingsValidationError, match="loop_guard_repeat_hard"):
+        validate_values({"loop_guard_repeat_soft": 8, "loop_guard_repeat_hard": 3})
+    with pytest.raises(SettingsValidationError, match="loop_guard_repeat_hard"):
+        validate_values({"loop_guard_repeat_soft": 4, "loop_guard_repeat_hard": 4})
+    with pytest.raises(SettingsValidationError, match="loop_guard_window_hard"):
+        validate_values({"loop_guard_window_soft": 6, "loop_guard_window_hard": 4})
+    with pytest.raises(SettingsValidationError, match="loop_guard_reasoning_hard"):
+        validate_values({"loop_guard_reasoning_soft": 5, "loop_guard_reasoning_hard": 3})
+
+    # Valid combinations succeed
+    assert validate_values({"loop_guard_repeat_soft": 0, "loop_guard_repeat_hard": 3}) == {
+        "loop_guard_repeat_soft": 0,
+        "loop_guard_repeat_hard": 3,
+    }
+    assert validate_values({"loop_guard_repeat_soft": 4, "loop_guard_repeat_hard": 0}) == {
+        "loop_guard_repeat_soft": 4,
+        "loop_guard_repeat_hard": 0,
+    }
+    assert validate_values({"loop_guard_repeat_soft": 8, "loop_guard_repeat_hard": 10}) == {
+        "loop_guard_repeat_soft": 8,
+        "loop_guard_repeat_hard": 10,
+    }
+    # Partial patch respects explicit current defaults
+    assert validate_values({"loop_guard_repeat_soft": 8}, current={"loop_guard_repeat_hard": 10}) == {
+        "loop_guard_repeat_soft": 8,
+    }
+    # Disabling loop_guard or editing unrelated keys is never blocked by broken existing config
+    broken = {"loop_guard_repeat_soft": 8, "loop_guard_repeat_hard": 3}
+    assert validate_values({"loop_guard_enabled": False}, current=broken) == {"loop_guard_enabled": False}
+    assert validate_values({"max_tokens": 2048}, current=broken) == {"max_tokens": 2048}
+
+
+def test_p1_2_load_loop_guard_config_warns_on_hand_edited_contradictions(monkeypatch):
+    warnings: list[str] = []
+    monkeypatch.setattr(loop_guard_mod._app_log, "warning", lambda fmt, *args: warnings.append(fmt % args if args else fmt))
+
+    cfg = load_config()
+    cfg.config["defaults"].update({
+        "loop_guard_enabled": True,
+        "loop_guard_repeat_soft": 1,
+        "loop_guard_repeat_hard": 1,
+        "loop_guard_window_size": 2,
+        "loop_guard_window_soft": 4,
+        "loop_guard_reasoning_window": 2,
+        "loop_guard_reasoning_soft": 3,
+    })
+    load_loop_guard_config()
+    assert len(warnings) == 1
+    msg = warnings[0]
+    assert "loop_guard_repeat_soft=1" in msg
+    assert "loop_guard_window_size(2) < loop_guard_window_soft(4)" in msg
+    assert "loop_guard_reasoning_window(2) < loop_guard_reasoning_soft(3)" in msg
+
+
+# ---------------------------------------------------------------------------
+# P1-3 & P1-4: Forced tool_choice 400 reject & hard-break status="rejected"
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tool_choice,expected", [
+    (None, False),
+    ("auto", False),
+    ("none", False),
+    ({"type": "auto"}, False),
+    ({"type": "auto", "disable_parallel_tool_use": True}, False),
+    ({"type": "none"}, False),
+    ({"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "bash"}]}, False),
+    ({"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}}, False),
+    ("required", True),
+    ({"type": "required"}, True),
+    ({"type": "any"}, True),
+    ({"type": "function", "function": {"name": "bash"}}, True),
+    ({"type": "function", "name": "bash"}, True),
+    ({"function": {"name": "bash"}}, True),
+    ({"type": "tool", "name": "bash"}, True),
+    ({"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "bash"}]}, True),
+    ({"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": []}}, True),
+    ({"type": "custom", "name": "apply_patch"}, True),
+    ({"type": "file_search"}, True),
+])
+def test_p1_3_tool_choice_requires_tool_matrix(tool_choice, expected):
+    assert tool_choice_requires_tool(tool_choice) is expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tool_choice", ["required", {"type": "function", "function": {"name": "bash"}}])
+def test_p1_3_chat_hard_break_rejects_400_on_forced_tool_choice(monkeypatch, stream, tool_choice):
+    api_key = _setup_user_and_provider("openai", "oai-fc", "qwen-fc")
+
+    async def fail_if_called(*_a, **_kw):
+        raise AssertionError("upstream must not be called on hard loop break")
+
+    monkeypatch.setattr(proxy, "_call_nonstream_with_fallbacks", fail_if_called)
+    monkeypatch.setattr(proxy, "_stream_events_with_fallbacks", fail_if_called)
+
+    messages = [{"role": "user", "content": "Inspect"}]
+    for i in range(6):
+        messages.append({
+            "role": "assistant",
+            "tool_calls": [{"id": f"call_{i}", "type": "function", "function": {"name": "bash", "arguments": '{"command":"cat x"}'}}],
+        })
+        messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": "same"})
+
+    ir_tmp = chat_completions_to_internal({"model": "oai-fc/qwen-fc", "messages": messages})
+    conv_key = proxy._conversation_cache_key(api_key, ir_tmp.messages, "")
+    tool_only_turns.increment(conv_key)
+    assert tool_only_turns.get(conv_key, 0) == 1
+
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "oai-fc/qwen-fc",
+            "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}],
+            "tool_choice": tool_choice,
+            "stream": stream,
+        },
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["code"] == "loop_guard_hard_break"
+    assert "consecutive_tool_repeat" in body["error"]["message"]
+    assert tool_only_turns.get(conv_key, 0) == 0
+
+    logs = list_request_logs(limit=5)
+    assert logs[0]["status"] == "rejected"
+    assert logs[0]["details"]["upstream_endpoint"] == "gateway_loop_guard"
+    assert logs[0]["details"]["loop_guard_action"] == "hard"
+    assert logs[0]["details"]["loop_guard_rejected_forced_tool_choice"] is True
+    stats = get_global_stats()
+    assert int(stats.get("rejected_calls", 0) or 0) == 1
+    assert int(stats.get("failed_calls", 0) or 0) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tool_choice", [{"type": "any"}, {"type": "tool", "name": "bash"}])
+def test_p1_3_messages_hard_break_rejects_400_on_forced_tool_choice(monkeypatch, stream, tool_choice):
+    api_key = _setup_user_and_provider("anthropic", "anth-fc", "claude-fc")
+
+    async def fail_if_called(*_a, **_kw):
+        raise AssertionError("upstream must not be called on hard loop break")
+
+    monkeypatch.setattr(proxy, "_call_nonstream_with_fallbacks", fail_if_called)
+    monkeypatch.setattr(proxy, "_stream_events_with_fallbacks", fail_if_called)
+
+    messages = [{"role": "user", "content": "Analyze"}]
+    for i in range(6):
+        messages.append({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": f"tu_{i}", "name": "bash", "input": {"command": "cat same"}}],
+        })
+        messages.append({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": f"tu_{i}", "content": "same"}],
+        })
+
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "anth-fc/claude-fc",
+            "messages": messages,
+            "tools": [{"name": "bash", "description": "run", "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": tool_choice,
+            "max_tokens": 1024,
+            "stream": stream,
+        },
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["type"] == "error"
+    assert body["error"]["type"] == "invalid_request_error"
+    assert "consecutive_tool_repeat" in body["error"]["message"]
+
+    logs = list_request_logs(limit=5)
+    assert logs[0]["status"] == "rejected"
+    assert logs[0]["details"]["upstream_endpoint"] == "gateway_loop_guard"
+    assert logs[0]["details"]["loop_guard_action"] == "hard"
+    stats = get_global_stats()
+    assert int(stats.get("rejected_calls", 0) or 0) == 1
+    assert int(stats.get("failed_calls", 0) or 0) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tool_choice", [
+    "required",
+    {"type": "function", "name": "bash"},
+    {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "bash"}]},
+])
+def test_p1_3_responses_hard_break_rejects_400_on_forced_tool_choice(monkeypatch, stream, tool_choice):
+    api_key = _setup_user_and_provider("openai", "resp-fc", "codex-fc")
+
+    async def fail_if_called(*_a, **_kw):
+        raise AssertionError("upstream must not be called on hard loop break")
+
+    monkeypatch.setattr(proxy, "_native_response_with_fallbacks", fail_if_called)
+    monkeypatch.setattr(proxy, "_call_nonstream_with_fallbacks", fail_if_called)
+    monkeypatch.setattr(proxy, "_stream_events_with_fallbacks", fail_if_called)
+
+    inp = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect"}]}]
+    for i in range(6):
+        inp.append({
+            "type": "function_call",
+            "call_id": f"call_{i}",
+            "name": "bash",
+            "arguments": '{"command":"cat same.txt"}',
+        })
+        inp.append({
+            "type": "function_call_output",
+            "call_id": f"call_{i}",
+            "output": "identical result",
+        })
+
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/responses",
+        json={
+            "model": "resp-fc/codex-fc",
+            "input": inp,
+            "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {}}}],
+            "tool_choice": tool_choice,
+            "stream": stream,
+        },
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["code"] == "loop_guard_hard_break"
+    assert "consecutive_tool_repeat" in body["error"]["message"]
+
+    logs = list_request_logs(limit=5)
+    assert logs[0]["status"] == "rejected"
+    assert logs[0]["details"]["upstream_endpoint"] == "gateway_loop_guard"
+    assert logs[0]["details"]["responses_mode"] == "gateway_loop_guard"
+    assert logs[0]["details"]["loop_guard_action"] == "hard"
+    stats = get_global_stats()
+    assert int(stats.get("rejected_calls", 0) or 0) == 1
+    assert int(stats.get("failed_calls", 0) or 0) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_p1_4_synthetic_hard_break_counted_as_rejected_not_success(monkeypatch, stream):
+    api_key = _setup_user_and_provider("anthropic", "anth-stat", "claude-stat")
+
+    async def fail_if_called(*_a, **_kw):
+        raise AssertionError("upstream must not be called on hard loop break")
+
+    monkeypatch.setattr(proxy, "_call_nonstream_with_fallbacks", fail_if_called)
+    monkeypatch.setattr(proxy, "_stream_events_with_fallbacks", fail_if_called)
+
+    messages = [{"role": "user", "content": "Analyze"}]
+    for i in range(6):
+        messages.append({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": f"tu_{i}", "name": "bash", "input": {"command": "cat same"}}],
+        })
+        messages.append({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": f"tu_{i}", "content": "same"}],
+        })
+
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "anth-stat/claude-stat",
+            "messages": messages,
+            "tools": [{"name": "bash", "description": "run", "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": {"type": "auto"},
+            "max_tokens": 1024,
+            "stream": stream,
+        },
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert resp.status_code == 200
+    logs = list_request_logs(limit=5)
+    assert logs[0]["status"] == "rejected"
+    assert logs[0]["details"]["upstream_endpoint"] == "gateway_loop_guard"
+    assert logs[0]["details"]["loop_guard_action"] == "hard"
+    stats = get_global_stats()
+    assert int(stats.get("total_calls", 0) or 0) == 1
+    assert int(stats.get("rejected_calls", 0) or 0) == 1
+    assert int(stats.get("failed_calls", 0) or 0) == 1
+
+
+# ---------------------------------------------------------------------------
+# P1-5: Second prepare_request_policy pass preserves loop_guard observability
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_p1_5_second_policy_pass_preserves_loop_guard_decision_without_duplicate_nudge():
+    dup_reasoning = "Verbatim repeated reasoning loop across multiple assistant turns without progress."
+    payload = {
+        "model": "gpt-test",
+        "messages": [{"role": "user", "content": "Loop"}],
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}],
+        "tool_choice": "auto",
+    }
+    for i in range(3):
+        payload["messages"].append({
+            "role": "assistant",
+            "reasoning_content": dup_reasoning,
+            "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": f"head -{10 * (i + 1)} a.txt"})}}],
+        })
+        payload["messages"].append({"role": "tool", "tool_call_id": f"c{i}", "content": f"slice {i}"})
+
+    req = chat_completions_to_internal(payload)
+
+    async def noop_preprocess(*_args, **_kwargs):
+        return False
+
+    first = await prepare_request_policy(
+        req,
+        username="alice",
+        api_key_value="k",
+        preprocess_request=noop_preprocess,
+        conversation_cache_key=lambda *_a: "p:conv1",
+        reasoning_context=lambda *_a: (None, {}),
+        log_label="responses.pass1",
+    )
+    assert first.loop_guard.action == "soft"
+    assert first.loop_guard.rule == RULE_REPEATED_REASONING
+    assert first.loop_guard.stripped_reasoning_count == 3
+    nudge_count_after_first = sum(1 for m in req.messages if m.extensions.get("loop_guard_nudge"))
+    assert nudge_count_after_first == 1
+
+    # Second pass with apply_ir_transforms=True must NOT append a second nudge
+    # and MUST preserve the cached LoopGuardDecision for routing_details/logging.
+    second = await prepare_request_policy(
+        req,
+        username="alice",
+        api_key_value="k",
+        preprocess_request=noop_preprocess,
+        conversation_cache_key=lambda *_a: "p:conv1",
+        reasoning_context=lambda *_a: (None, {}),
+        log_label="responses.pass2",
+    )
+    nudge_count_after_second = sum(1 for m in req.messages if m.extensions.get("loop_guard_nudge"))
+    assert nudge_count_after_second == 1
+    assert second.loop_guard.action == "soft"
+    assert second.loop_guard.rule == RULE_REPEATED_REASONING
+    assert second.loop_guard.count == 3
+    assert second.loop_guard.stripped_reasoning_count == 3
+    details = routing_details_from_policy(second)
+    assert details["loop_guard_action"] == "soft"
+    assert details["loop_guard_rule"] == RULE_REPEATED_REASONING
+    assert details["loop_guard_count"] == 3
+    assert details["loop_guard_stripped_reasoning"] == 3
+
+
+def test_p1_5_responses_two_pass_compat_persists_loop_guard_details(monkeypatch):
+    api_key = _setup_user_and_provider("openai", "resp-2p", "qwen-2p")
+    set_model_responses_capability(
+        "resp-2p",
+        "qwen-2p",
+        status="unsupported",
+        streaming=False,
+        streaming_status="unsupported",
+        error=RESPONSES_CAPABILITY_PROBE_MARKER,
+        expires_at=responses_capability_expiry("unsupported"),
+    )
+
+    inp = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect"}]}]
+    for i in range(4):
+        inp.append({
+            "type": "function_call",
+            "call_id": f"call_{i}",
+            "name": "bash",
+            "arguments": '{"command":"cat same.txt"}',
+        })
+        inp.append({
+            "type": "function_call_output",
+            "call_id": f"call_{i}",
+            "output": "identical result",
+        })
+
+    observed_nudges = []
+
+    async def fake_call_nonstream(policy, internal, **_kwargs):
+        nudges = [m for m in internal.messages if m.extensions.get("loop_guard_nudge")]
+        observed_nudges.append(len(nudges))
+        assert policy.loop_guard.action == "soft"
+        assert policy.loop_guard.rule == RULE_CONSECUTIVE_TOOL_REPEAT
+        return (
+            InternalOutputMessage(
+                role="assistant",
+                text="Switched to a new step.",
+                finish_reason="stop",
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            ),
+            {"id": "resp-2p", "provider_type": "openai"},
+            "resp-2p",
+        )
+
+    monkeypatch.setattr(proxy, "_call_nonstream_with_fallbacks", fake_call_nonstream)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/responses",
+        json={
+            "model": "resp-2p/qwen-2p",
+            "input": inp,
+            "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {}}}],
+            "stream": False,
+        },
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert resp.status_code == 200
+    assert observed_nudges == [1]
+
+    logs = list_request_logs(limit=5)
+    assert logs
+    details = logs[0]["details"]
+    assert details["loop_guard_action"] == "soft"
+    assert details["loop_guard_rule"] == RULE_CONSECUTIVE_TOOL_REPEAT
+    assert details["loop_guard_count"] == 4
+    assert details["loop_guard_tool_name"] == "bash"
