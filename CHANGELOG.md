@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-06
+
+### Fixed
+- **流式生命周期、取消清理与连接池引用安全**：`iter_output_idle_timeout` 在 `idle_timeout<=0` 或异常退出时级联关闭上游流；屏蔽流式与非流式终态记账、日志写入免受客户端取消中断；`iter_stream_async` 在清理阶段彻底关闭底层传输连接；`http_pool` 客户端在重载/回收前追踪活跃引用，避免在途流被提前关闭；客户端主动断连准确记录为 `cancelled`。
+- **原生 Responses、回退策略与错误分类**：原生 Responses 转发移除 `Accept-Encoding` 避免上游压缩流解析异常；将 HTTP `408` 归入 `timeout` 触发器以支持超时回退；`attempt_timeout` 准确隔离首包等待与流中静默超时；约束携带状态参数（如 `previous_response_id`）时的跨模型回退边界；修复 `TTLDict` 过期/容量清理与部分模型能力解析细节。
+- **OpenAI / Anthropic / Responses 协议保真与工具调用修复**：修复 Anthropic/OpenAI SSE 解析边界、多块 thinking/text/tool_use 状态切换、usage 与缓存 token 统计（含 Pydantic v2 `reasoning_content` 字段注入及 `prompt_tokens_details` 字典/对象兼容）；加固畸形工具参数清理、图像数据 URI 扫描与 `tool_leak` 抢救校验；完善 `ingress`/`ir`/`egress` 多模态与函数调用往返保真。
+- **图像桥接、并发预算与 SQLite 存储健壮性**：修复图像桥接与批次并发协调、预算扣减及定时清理任务（将 `cleanup_image_results` 接入周期维护循环）；修复 SQLite 连接跨线程追踪与优雅关闭（`close_all_thread_connections`），为 `request_logs` 新增 `(username, id)` 与 `(status, id)` 复合索引，并完善管理端统计时间桶限制与输入校验。
+- **运行日志、注册表刷新与后台任务容错**：加固 `model_registry` 并发刷新锁与失败退避、日志轮转与读取分页边界、配置加载与管理端异常细节返回。
+
+### Changed
+- **离线前端资产与容器健康检查**：将 Chart.js 静态资源内置到 `app/web/static/vendor/chart.umd.min.js`，消除内网管理页对外部 CDN 的依赖；新增 `GET /health` 端点（返回 `{"status": "ok", "version": ...}`）、`Dockerfile` `HEALTHCHECK`、`uvicorn` `timeout_graceful_shutdown=20` 与 `docker-compose.yml` `stop_grace_period: 30s`。
+
+### Tests
+- 新增 `tests/test_audit_fixes_batch1.py` 至 `batch5.py` 共 37 个回归用例并更新既有相关断言；全量 **1297 passed**（较 0.15.1 +37）。
+
 ## [0.15.1] - 2026-12-06
 
 ### Fixed
