@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import threading
 import time
 
@@ -273,6 +274,80 @@ def ir_reasoning_message_count(messages: list[InternalMessage]) -> int:
     return sum(1 for msg in messages if any(part.kind == "reasoning" for part in msg.parts))
 
 
+_LOW_ENTROPY_ID_PREFIX_RE = re.compile(
+    r"^(?:chatcmpl[-_]tool[-_]|function[-_]call[-_]|tool[-_]call[-_]|tool[-_]use[-_]|"
+    r"call[-_]|toolu[-_]|fc[-_]|tc[-_]|tool[-_]|fn[-_]|id[-_])+",
+    re.IGNORECASE,
+)
+_VALID_HIGH_ENTROPY_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_UUID_SUBSTRING_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_DETERMINISTIC_NAME_COUNTER_RE = re.compile(
+    r"^[A-Za-z]+(?:[_-][A-Za-z]+)*[_-]?\d+$"
+)
+_LEADING_COUNTER_RE = re.compile(r"^\d+[_-]")
+_TRAILING_COUNTER_RE = re.compile(r"[_-]\d+$")
+
+
+def _has_random_token_entropy(token: str) -> bool:
+    alnum = re.sub(r"[^A-Za-z0-9]", "", token)
+    if len(alnum) < 12 or len(set(alnum.lower())) < 6:
+        return False
+    digit_count = sum(ch.isdigit() for ch in alnum)
+    alpha_count = sum(ch.isalpha() for ch in alnum)
+    if digit_count >= 2 and alpha_count >= 2:
+        return True
+    # Pure alphabetic base62/base58 token without separators: require >= 16 chars
+    # with strong mixed-case diversity.
+    if (
+        "_" not in token
+        and "-" not in token
+        and len(alnum) >= 16
+        and len(set(alnum)) >= 10
+        and sum(ch.islower() for ch in alnum) >= 4
+        and sum(ch.isupper() for ch in alnum) >= 4
+    ):
+        return True
+    return False
+
+
+def _is_high_entropy_tool_call_id(tool_call_id: str) -> bool:
+    """Whether ``tool_call_id`` carries enough entropy for cross-conv_key lookup.
+
+    Short sequential or deterministic tool-name+index IDs (e.g. ``call_0``,
+    ``toolu_0``, ``functions.read_file:0``, ``search_codebase:1``,
+    ``call_read_file_12``, ``ReadFile_0``) are routinely reused across
+    unrelated sessions under the same API key by Kimi/Moonshot/vLLM/Ollama/
+    llama.cpp. Allowing them in ``reasoning_tool_global_cache`` leaks private
+    reasoning from session A into brand-new session B and can self-trigger
+    loop_guard.
+    """
+    tid = (tool_call_id or "").strip()
+    if not tid or ":" in tid or "." in tid:
+        return False
+    if not _VALID_HIGH_ENTROPY_ID_RE.fullmatch(tid):
+        return False
+    if _UUID_SUBSTRING_RE.search(tid):
+        return True
+    payload = _LOW_ENTROPY_ID_PREFIX_RE.sub("", tid)
+    if not payload:
+        return False
+    if _DETERMINISTIC_NAME_COUNTER_RE.fullmatch(payload):
+        return False
+    stem = payload
+    stripped_counter = False
+    if _LEADING_COUNTER_RE.search(stem):
+        stem = _LEADING_COUNTER_RE.sub("", stem)
+        stripped_counter = True
+    if _TRAILING_COUNTER_RE.search(stem):
+        stem = _TRAILING_COUNTER_RE.sub("", stem)
+        stripped_counter = True
+    if stripped_counter and not _has_random_token_entropy(stem):
+        return False
+    return _has_random_token_entropy(payload)
+
+
 def _principal_of(conv_key: str) -> str:
     """取会话键的调用方段（第一个冒号前），用于全局缓存的隔离前缀。"""
     return conv_key.split(":", 1)[0] if conv_key else ""
@@ -283,10 +358,42 @@ def _global_reasoning_key(conv_key: str, tool_call_id: str) -> str:
 
     旧实现用裸 tool_call_id 做键：不同用户/会话的上游若发出相同 id（尤其
     是旧版合成 id “前缀+秒级时间戳”形态）就会把别人的 reasoning 注入本会话
-    （bug-2026-10-05 H-1）。现在用调用方段做前缀：同一 API key 内仍可跨
-    conv_key 漂移回查（设计初衷），跨用户永久隔离。
+    （bug-2026-10-05 H-1）。现在用调用方段做前缀，并限制仅高熵 tool_call_id
+    可入/查全局缓存：跨用户永久隔离，同 API key 下不同会话的低熵短序号 ID
+    （如 call_0 / toolu_0）也不再跨会话串流。
     """
     return f"{_principal_of(conv_key)}\x00{tool_call_id}"
+
+
+def _user_message_digest(msg) -> str | None:
+    if isinstance(msg, InternalMessage):
+        if msg.role != "user":
+            return None
+        text = ir_text_for_cache(msg)
+        if not text and msg.parts:
+            text = json.dumps(
+                [part.raw if part.raw is not None else part.kind for part in msg.parts],
+                sort_keys=True,
+                default=str,
+            )
+        if text:
+            return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        return None
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return None
+    content = msg.get("content")
+    text = message_text(content)
+    if not text and isinstance(content, list):
+        text = json.dumps(content, sort_keys=True, default=str)
+    if text:
+        return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    return None
+
+
+def _conv_key_from_digests(principal: str, digests: list[str]) -> str:
+    fingerprint = "\n---\n".join(digests)
+    conv_hash = hashlib.sha256(fingerprint.encode()).hexdigest()[:16]
+    return f"{principal}:{conv_hash}"
 
 
 def remember_response_chain_key(response_id: str, conv_key: str) -> None:
@@ -310,34 +417,16 @@ def conversation_cache_key(api_key: str, messages: list, response_chain_id: str 
     # 但不再丢弃第 200 字符之后的内容。限定前 3 条是为了键在轮次间可重现。
     digests = []
     for msg in messages:
-        if isinstance(msg, InternalMessage):
-            if msg.role != "user":
-                continue
-            text = ir_text_for_cache(msg)
-            if not text and msg.parts:
-                text = json.dumps([part.raw if part.raw is not None else part.kind for part in msg.parts], sort_keys=True, default=str)
-            if text:
-                digests.append(hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest())
-                if len(digests) >= 3:
-                    break
-            continue
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        text = message_text(content)
-        if not text and isinstance(content, list):
-            text = json.dumps(content, sort_keys=True, default=str)
-        if text:
-            digests.append(hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest())
+        digest = _user_message_digest(msg)
+        if digest is not None:
+            digests.append(digest)
             if len(digests) >= 3:
                 break
-    fingerprint = "\n---\n".join(digests)
-    conv_hash = hashlib.sha256(fingerprint.encode()).hexdigest()[:16]
     # 调用方段用 API key 的摘要而非明文：旧键把完整明文 key（共 50 字符）
     # 嵌进 conv_key，而多处日志打 conv_key[:60]/全文，密钥直接落盘
     # （bug-2026-10-05 M-5）。
     principal = hashlib.sha256(api_key.encode()).hexdigest()[:16] if api_key else "legacy"
-    return f"{principal}:{conv_hash}"
+    return _conv_key_from_digests(principal, digests)
 
 
 def ir_text_for_cache(message: InternalMessage) -> str:
@@ -356,9 +445,11 @@ def remember_reasoning_content(conv_key: str, reasoning_content: str, tool_call_
     if not ids:
         return
     tool_map = dict(reasoning_tool_cache.get(conv_key, {}) or {})
+    principal = _principal_of(conv_key)
     for tid in ids:
         tool_map[tid] = reasoning_content
-        reasoning_tool_global_cache[_global_reasoning_key(conv_key, tid)] = reasoning_content
+        if principal and _is_high_entropy_tool_call_id(tid):
+            reasoning_tool_global_cache[_global_reasoning_key(conv_key, tid)] = reasoning_content
     while len(tool_map) > 200:
         oldest = next(iter(tool_map))
         tool_map.pop(oldest, None)
@@ -374,15 +465,55 @@ def reasoning_context(conv_key: str, messages: list[InternalMessage] | None = No
 
 def merge_global_reasoning_context(conv_key: str, messages: list[InternalMessage], tool_map: dict) -> dict:
     merged = dict(tool_map or {})
-    if not _principal_of(conv_key):
+    principal = _principal_of(conv_key)
+    if not principal:
         return merged
+
+    # 1. 同会话前缀键回查：conversation_cache_key 仅对前 3 条 user 消息做摘要，
+    # 追加第 2/3 条 user 消息时 conv_key 会在同一会话内合法漂移。按消息出现顺序
+    # 还原每个 assistant tool_call 产出时所处的精确前缀 conv_key，使短序号 ID
+    # （如 call_1）在同会话漂移后仍可命中，同时绝不向其它会话泄露。
+    digests: list[str] = []
+    prefix_key_cache: dict[int, str] = {}
+    producing_keys: dict[str, str] = {}
+    tool_result_ids: list[str] = []
+
     for msg in messages or []:
         if not isinstance(msg, InternalMessage):
             continue
-        for part in msg.parts:
-            if part.kind != "tool_result" or not part.tool_call_id or part.tool_call_id in merged:
+        if msg.role == "user":
+            for part in msg.parts:
+                if part.kind == "tool_result" and part.tool_call_id:
+                    tool_result_ids.append(part.tool_call_id)
+            if len(digests) < 3:
+                digest = _user_message_digest(msg)
+                if digest is not None:
+                    digests.append(digest)
+        elif msg.role == "assistant":
+            k = len(digests)
+            if k not in prefix_key_cache:
+                prefix_key_cache[k] = _conv_key_from_digests(principal, digests)
+            turn_key = prefix_key_cache[k]
+            for part in msg.parts:
+                if part.kind == "tool_call" and part.tool_call_id:
+                    producing_keys[part.tool_call_id] = turn_key
+        elif msg.role == "tool":
+            for part in msg.parts:
+                if part.kind == "tool_result" and part.tool_call_id:
+                    tool_result_ids.append(part.tool_call_id)
+
+    for tid in tool_result_ids:
+        if tid in merged:
+            continue
+        turn_key = producing_keys.get(tid)
+        if turn_key and turn_key != conv_key:
+            prefix_map = reasoning_tool_cache.get(turn_key)
+            if isinstance(prefix_map, dict) and prefix_map.get(tid):
+                merged[tid] = prefix_map[tid]
                 continue
-            rc = reasoning_tool_global_cache.get(_global_reasoning_key(conv_key, part.tool_call_id))
+        # 2. 跨 conv_key 全局兜底仅对高熵 tool_call_id 开放，杜绝 call_0/toolu_0 跨会话串流。
+        if _is_high_entropy_tool_call_id(tid):
+            rc = reasoning_tool_global_cache.get(_global_reasoning_key(conv_key, tid))
             if rc:
-                merged[part.tool_call_id] = rc
+                merged[tid] = rc
     return merged

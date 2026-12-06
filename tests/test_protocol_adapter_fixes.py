@@ -202,6 +202,83 @@ async def test_anthropic_adapter_compacts_tool_index_after_text_block(monkeypatc
     assert [idx for _, idx in tool_events] == [0, 0, 0], tool_events
 
 
+@pytest.mark.asyncio
+async def test_anthropic_streaming_synthesized_tool_id_unique_across_messages(monkeypatch):
+    """Missing upstream tool_use id must synthesize a high-entropy ID unique across messages."""
+
+    def _make_stream():
+        class FakeStream:
+            status_code = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def aiter_lines(self):
+                yield "event: message_start"
+                yield 'data: {"type":"message_start","message":{"usage":{"input_tokens":1}}}'
+                yield "event: content_block_start"
+                yield 'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"run"}}'
+                yield "event: content_block_delta"
+                yield 'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"x\\":1}"}}'
+                yield "event: content_block_stop"
+                yield 'data: {"type":"content_block_stop","index":0}'
+                yield "event: message_delta"
+                yield 'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}'
+                yield "event: message_stop"
+                yield 'data: {"type":"message_stop"}'
+
+        return FakeStream()
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _make_stream()
+
+    monkeypatch.setattr(anthropic_streaming, "shared_client", lambda *args, **kwargs: FakeClient())
+
+    async def _collect_ids():
+        ids = []
+        async for event in iter_anthropic_output_events(
+            provider_info={"id": "anth", "api_base": "https://a.example", "api_key": "k"},
+            messages=[{"role": "user", "content": "hi"}],
+            body={},
+            max_tokens=16,
+            temperature=0.7,
+            model="claude-test",
+        ):
+            if event.kind in {"tool_call_start", "tool_call_arguments_delta", "tool_call_done"}:
+                ids.append((event.kind, event.tool_call_id, event.call_id))
+        return ids
+
+    first = await _collect_ids()
+    second = await _collect_ids()
+
+    assert [k for k, _, _ in first] == ["tool_call_start", "tool_call_arguments_delta", "tool_call_done"]
+    assert [k for k, _, _ in second] == ["tool_call_start", "tool_call_arguments_delta", "tool_call_done"]
+
+    # Within a single message, start/delta/done all share one consistent synthesized ID.
+    first_tids = {tid for _, tid, _ in first}
+    second_tids = {tid for _, tid, _ in second}
+    assert len(first_tids) == 1
+    assert len(second_tids) == 1
+
+    tid_1 = next(iter(first_tids))
+    tid_2 = next(iter(second_tids))
+    assert tid_1.startswith("toolu_") and tid_1 != "toolu_0" and len(tid_1) >= 20
+    assert tid_2.startswith("toolu_") and tid_2 != "toolu_0" and len(tid_2) >= 20
+    assert tid_1 != tid_2
+    assert {cid for _, _, cid in first} == {f"call_{tid_1}"}
+    assert {cid for _, _, cid in second} == {f"call_{tid_2}"}
+
+
 # ---------------------------------------------------------------------------
 # #6 无签名 thinking 块不发给 Anthropic 上游
 

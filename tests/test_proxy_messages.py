@@ -1193,6 +1193,168 @@ def test_reasoning_context_falls_back_to_tool_id_when_conversation_key_drifts():
     assert "reasoning_content" not in projected[5]
 
 
+def test_reasoning_context_blocks_cross_session_low_entropy_id_but_allows_high_entropy_same_principal():
+    session_a = openai_messages_to_ir([
+        {"role": "user", "content": "Private session A prompt"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": "run", "arguments": "{}"}},
+            {"id": "toolu_9f8e7d6c5b4a3210fedc", "type": "function", "function": {"name": "run", "arguments": "{}"}},
+        ]},
+    ])
+    session_b = openai_messages_to_ir([
+        {"role": "user", "content": "Unrelated session B prompt"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": "run", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "result b"},
+    ])
+    compacted_a = openai_messages_to_ir([
+        {"role": "user", "content": "Compacted summary of session A"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "toolu_9f8e7d6c5b4a3210fedc", "type": "function", "function": {"name": "run", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "toolu_9f8e7d6c5b4a3210fedc", "content": "result a"},
+    ])
+
+    key_a = _conversation_cache_key("api-iso-test", session_a)
+    key_b = _conversation_cache_key("api-iso-test", session_b)
+    key_compacted_a = _conversation_cache_key("api-iso-test", compacted_a)
+    key_other_user = _conversation_cache_key("api-other-user", compacted_a)
+
+    _remember_reasoning_content(key_a, "secret reasoning A", ["call_0", "toolu_9f8e7d6c5b4a3210fedc"])
+
+    # Same API key, brand new session B reusing call_0 -> MUST NOT leak session A's reasoning.
+    _, map_b = _reasoning_context(key_b, session_b)
+    assert map_b == {}
+
+    # Same API key, compacted session A with high-entropy ID -> still recovers.
+    _, map_compacted = _reasoning_context(key_compacted_a, compacted_a)
+    assert map_compacted == {"toolu_9f8e7d6c5b4a3210fedc": "secret reasoning A"}
+
+    # Different API key with same high-entropy ID -> permanently isolated.
+    _, map_other = _reasoning_context(key_other_user, compacted_a)
+    assert map_other == {}
+
+
+def test_deterministic_tool_name_index_ids_blocked_from_global_cache_but_recover_via_same_session_prefix():
+    from app.core.state import _global_reasoning_key, _is_high_entropy_tool_call_id
+
+    deterministic_ids = [
+        "functions.read_file:0",
+        "functions.get_weather:12",
+        "search_codebase:1",
+        "tool.name:0",
+        "call_read_file_0",
+        "call_read_file_12",
+        "ReadFile_0",
+        "get_weather_1",
+        "call_12_search_codebase",
+    ]
+    high_entropy_ids = [
+        "call_abc123DEF456xyz789",
+        "toolu_01A09q90qw90lq917835lq9",
+        "toolu_9f8e7d6c5b4a3210fedc",
+        "fc_67890abcdef123456",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "call_AbCdEfGhIjKlMnOpQrStUvWx",
+    ]
+
+    for tid in deterministic_ids:
+        assert _is_high_entropy_tool_call_id(tid) is False, tid
+    for tid in high_entropy_ids:
+        assert _is_high_entropy_tool_call_id(tid) is True, tid
+
+    api_key = "api-kimi-det-iso"
+    session_a_turn1 = openai_messages_to_ir([
+        {"role": "user", "content": "Session A: audit production credentials"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                for tid in (*deterministic_ids, *high_entropy_ids)
+            ],
+        },
+    ])
+    key_a1 = _conversation_cache_key(api_key, session_a_turn1)
+    _remember_reasoning_content(key_a1, "session A private thought", [*deterministic_ids, *high_entropy_ids])
+
+    # None of the deterministic IDs may enter reasoning_tool_global_cache.
+    for tid in deterministic_ids:
+        assert _reasoning_tool_global_cache.get(_global_reasoning_key(key_a1, tid)) is None
+
+    # Brand new Session B under the SAME API key reusing those deterministic IDs must NOT leak.
+    session_b = openai_messages_to_ir([
+        {"role": "user", "content": "Session B: completely unrelated coding question"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                for tid in deterministic_ids
+            ],
+        },
+        *[
+            {"role": "tool", "tool_call_id": tid, "content": f"session b out for {tid}"}
+            for tid in deterministic_ids
+        ],
+    ])
+    key_b = _conversation_cache_key(api_key, session_b)
+    assert key_b != key_a1
+    _, map_b = _reasoning_context(key_b, session_b)
+    assert map_b == {}
+
+    # Same Session A after conv_key drifts (2nd user message added) MUST still recover deterministic IDs via prefix key.
+    session_a_turn2 = openai_messages_to_ir([
+        {"role": "user", "content": "Session A: audit production credentials"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                for tid in deterministic_ids
+            ],
+        },
+        *[
+            {"role": "tool", "tool_call_id": tid, "content": f"session a out for {tid}"}
+            for tid in deterministic_ids
+        ],
+        {"role": "user", "content": "continue checking"},
+    ])
+    key_a2 = _conversation_cache_key(api_key, session_a_turn2)
+    assert key_a2 != key_a1
+    _, map_a2 = _reasoning_context(key_a2, session_a_turn2)
+    for tid in deterministic_ids:
+        assert map_a2.get(tid) == "session A private thought", tid
+
+    # Compacted Session A (different first user message, same principal) MUST still recover every high-entropy ID.
+    compacted_a = openai_messages_to_ir([
+        {"role": "user", "content": "Compacted history summary for Session A"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                for tid in high_entropy_ids
+            ],
+        },
+        *[
+            {"role": "tool", "tool_call_id": tid, "content": f"compacted out for {tid}"}
+            for tid in high_entropy_ids
+        ],
+    ])
+    key_compacted = _conversation_cache_key(api_key, compacted_a)
+    assert key_compacted != key_a1
+    _, map_compacted = _reasoning_context(key_compacted, compacted_a)
+    for tid in high_entropy_ids:
+        assert map_compacted.get(tid) == "session A private thought", tid
+
+    # Different API key must never recover even high-entropy IDs.
+    key_other = _conversation_cache_key("api-different-principal", compacted_a)
+    _, map_other_principal = _reasoning_context(key_other, compacted_a)
+    assert map_other_principal == {}
+
+
 def test_anthropic_content_to_ir_filters_empty_text():
     result = anthropic_messages_to_ir([{"role": "user", "content": [
         {"type": "text", "text": ""},

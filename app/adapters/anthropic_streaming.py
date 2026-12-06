@@ -1,6 +1,7 @@
+import asyncio
 import json
 import time
-import asyncio
+import uuid
 
 import httpx
 from fastapi import HTTPException
@@ -72,6 +73,15 @@ async def _iter_anthropic_sse_events(lines):
         raise
     if data_lines:
         yield event_name, "\n".join(data_lines)
+
+
+def _ensure_tool_id(state: dict) -> str:
+    """Return the block's upstream tool ID or synthesize a globally unique one."""
+    tool_id = state.get("id")
+    if not tool_id:
+        tool_id = f"toolu_{uuid.uuid4().hex[:20]}"
+        state["id"] = tool_id
+    return tool_id
 
 
 def _tool_slot(block_states: dict, block_index: int) -> int:
@@ -320,7 +330,7 @@ async def _iter_anthropic_stream_once(
                             raw=data,
                         )
                 elif block_type == "tool_use":
-                    tool_id = block.get("id", "") or f"toolu_{block_index}"
+                    tool_id = _ensure_tool_id(block_states[block_index])
                     call_id = tool_id if str(tool_id).startswith("call_") else f"call_{tool_id}"
                     _tool_log.debug(
                         "[anthropic_stream_adapter] tool_start index=%d id=%s name=%s",
@@ -350,7 +360,7 @@ async def _iter_anthropic_stream_once(
                     partial = delta.get("partial_json", "")
                     if partial:
                         state["arguments"] = state.get("arguments", "") + partial
-                        tool_id = state.get("id") or f"toolu_{block_index}"
+                        tool_id = _ensure_tool_id(state)
                         call_id = tool_id if str(tool_id).startswith("call_") else f"call_{tool_id}"
                         _tool_log.debug(
                             "[anthropic_stream_adapter] tool_args_delta index=%d id=%s chars=%d total_chars=%d",
@@ -394,7 +404,7 @@ async def _iter_anthropic_stream_once(
                 block_index = int(data.get("index", 0))
                 state = block_states.get(block_index, {})
                 if state.get("type") == "tool_use":
-                    tool_id = state.get("id") or f"toolu_{block_index}"
+                    tool_id = _ensure_tool_id(state)
                     call_id = tool_id if str(tool_id).startswith("call_") else f"call_{tool_id}"
                     if not state.get("arguments"):
                         initial_input = state.get("initial_input")

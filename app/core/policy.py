@@ -276,16 +276,35 @@ def inject_reasoning_content(
         if msg.role == "assistant" and _ir_message_has_tool_calls(msg) and not _ir_message_has_reasoning(msg):
             candidate_indexes.append(idx)
 
+    tool_id_turn_counts: dict[str, int] = {}
+    if candidate_indexes and tool_map:
+        for msg in messages:
+            if msg.role != "assistant":
+                continue
+            for tid in set(_ir_tool_call_ids(msg)):
+                tool_id_turn_counts[tid] = tool_id_turn_counts.get(tid, 0) + 1
+    collided_ids = {tid for tid, count in tool_id_turn_counts.items() if count > 1}
+
     injected = 0
     for idx in reversed(candidate_indexes):
         msg = messages[idx]
         rc = None
         source = ""
-        for tid in _ir_tool_call_ids(msg):
-            if tid in tool_map:
+        matched_tid = ""
+        tids = _ir_tool_call_ids(msg)
+        for tid in tids:
+            if tid in tool_map and tid not in collided_ids:
                 rc = tool_map[tid]
                 source = "tool_map"
+                matched_tid = tid
                 break
+        if rc is None:
+            for tid in tids:
+                if tid in tool_map:
+                    rc = tool_map[tid]
+                    source = "tool_map"
+                    matched_tid = tid
+                    break
         if rc is None and cached_rc is not None:
             rc = cached_rc
             source = "conv_fallback"
@@ -293,7 +312,10 @@ def inject_reasoning_content(
             rc = ""
             source = "empty_fallback"
         if rc is not None:
-            msg.parts.insert(0, reasoning_part(rc, extensions={"injected_source": source}))
+            ext = {"injected_source": source}
+            if matched_tid:
+                ext["injected_tool_call_id"] = matched_tid
+            msg.parts.insert(0, reasoning_part(rc, extensions=ext))
             injected += 1
     if injected or candidate_indexes or cached_rc is not None or tool_map:
         _app_log.debug(

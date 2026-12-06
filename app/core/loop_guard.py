@@ -32,7 +32,7 @@ from typing import Any, Literal
 
 from app.config import get_default
 from app.core.output import InternalOutputMessage
-from app.core.types import InternalMessage, InternalPart, InternalRequest, text_part
+from app.core.types import InternalMessage, InternalPart, InternalRequest, reasoning_part, text_part
 
 
 RULE_CONSECUTIVE_TOOL_REPEAT = "consecutive_tool_repeat"
@@ -40,6 +40,7 @@ RULE_OSCILLATING_TOOL_LOOP = "oscillating_tool_loop"
 RULE_REPEATED_REASONING = "repeated_reasoning"
 
 MIN_REASONING_CHARS = 32
+STRIPPED_REASONING_PLACEHOLDER = "[duplicate reasoning omitted]"
 
 _RULE_PRIORITY = {
     RULE_CONSECUTIVE_TOOL_REPEAT: 3,
@@ -83,6 +84,7 @@ class LoopGuardDecision:
     window: int = 0
     tool_name: str = ""
     arguments_preview: str = ""
+    reasoning_hash: str = ""
     reasoning_preview: str = ""
     matched_message_indexes: list[int] = field(default_factory=list)
     stripped_reasoning_count: int = 0
@@ -249,11 +251,36 @@ def _hash_tool_result(part: InternalPart) -> str:
     return hashlib.sha256("\0".join(chunks).encode("utf-8", errors="replace")).hexdigest()
 
 
+def _hash_reasoning_text(text: str) -> str:
+    norm = _collapse_ws(text)
+    if not norm or len(norm) < MIN_REASONING_CHARS:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _collided_tool_call_ids(messages: list[InternalMessage]) -> set[str]:
+    """Return tool_call_ids reused across more than one assistant turn."""
+    turn_counts: dict[str, int] = {}
+    for msg in messages:
+        if msg.role != "assistant":
+            continue
+        seen_in_turn = {
+            part.tool_call_id
+            for part in (msg.parts or [])
+            if part.kind == "tool_call" and part.tool_call_id
+        }
+        for tid in seen_in_turn:
+            turn_counts[tid] = turn_counts.get(tid, 0) + 1
+    return {tid for tid, count in turn_counts.items() if count > 1}
+
+
 def _extract_turn_reasoning(
     msg: InternalMessage,
     tool_calls: list[InternalPart],
     tool_reasoning_map: dict[str, Any] | None,
+    collided_tool_call_ids: set[str] | None = None,
 ) -> tuple[str, str]:
+    collided = collided_tool_call_ids or set()
     parts_text: list[str] = []
     for part in msg.parts or []:
         if part.kind != "reasoning":
@@ -262,9 +289,26 @@ def _extract_turn_reasoning(
             isinstance(part.raw, dict) and part.raw.get("type") == "redacted_thinking"
         ):
             continue
+        if part.extensions.get("loop_guard_stripped"):
+            continue
+        injected_source = part.extensions.get("injected_source")
         # Never treat gateway conversation-level fallback injection as the model's
         # actual turn reasoning, or multi-turn fallback replay would trip Rule 3.
-        if part.extensions.get("injected_source") in ("conv_fallback", "empty_fallback"):
+        if injected_source in ("conv_fallback", "empty_fallback"):
+            continue
+        if injected_source == "tool_map":
+            # A tool_call_id reused across turns (e.g. local engines emitting
+            # call_0 every turn) overwrites earlier turns in tool_map; skip such
+            # collided injections so gateway injection never self-triggers Rule 3.
+            injected_tid = str(part.extensions.get("injected_tool_call_id") or "")
+            if injected_tid:
+                if injected_tid in collided:
+                    continue
+            else:
+                turn_tids = [call.tool_call_id for call in tool_calls if call.tool_call_id]
+                if not turn_tids or any(tid in collided for tid in turn_tids):
+                    continue
+        elif injected_source:
             continue
         if part.text:
             parts_text.append(part.text)
@@ -272,7 +316,11 @@ def _extract_turn_reasoning(
     combined = "\n".join(parts_text)
     if not combined.strip() and tool_reasoning_map and tool_calls:
         for call in tool_calls:
-            if call.tool_call_id and call.tool_call_id in tool_reasoning_map:
+            if (
+                call.tool_call_id
+                and call.tool_call_id not in collided
+                and call.tool_call_id in tool_reasoning_map
+            ):
                 candidate = tool_reasoning_map.get(call.tool_call_id)
                 if isinstance(candidate, str) and candidate.strip():
                     combined = candidate
@@ -349,6 +397,7 @@ def _extract_turns(
     if earliest_assistant < 0:
         return []
 
+    collided_ids = _collided_tool_call_ids(messages)
     turns: list[_AssistantTurn] = []
     pos = earliest_assistant
     total = len(messages)
@@ -403,7 +452,12 @@ def _extract_turns(
             if all_matched and triples:
                 tool_sig = tuple(sorted(triples))
 
-        reasoning_hash, reasoning_preview = _extract_turn_reasoning(msg, tool_calls, tool_reasoning_map)
+        reasoning_hash, reasoning_preview = _extract_turn_reasoning(
+            msg,
+            tool_calls,
+            tool_reasoning_map,
+            collided_tool_call_ids=collided_ids,
+        )
         turns.append(
             _AssistantTurn(
                 msg_index=pos,
@@ -543,6 +597,7 @@ def evaluate_loop_guard(
                     count=len(r_hard_matches),
                     threshold=cfg.reasoning_hard,
                     window=rw_hard,
+                    reasoning_hash=latest.reasoning_hash,
                     reasoning_preview=latest.reasoning_preview,
                     matched_message_indexes=r_hard_matches,
                 )
@@ -555,6 +610,7 @@ def evaluate_loop_guard(
                     count=len(r_soft_matches),
                     threshold=cfg.reasoning_soft,
                     window=rw_soft,
+                    reasoning_hash=latest.reasoning_hash,
                     reasoning_preview=latest.reasoning_preview,
                     matched_message_indexes=r_soft_matches,
                 )
@@ -583,6 +639,17 @@ def build_soft_correction_prompt(decision: LoopGuardDecision) -> str:
     )
 
 
+def _is_strippable_reasoning_part(part: InternalPart) -> bool:
+    return (
+        part.kind == "reasoning"
+        and not part.extensions.get("signature")
+        and not part.extensions.get("redacted")
+        and not part.extensions.get("loop_guard_stripped")
+        and not (isinstance(part.raw, dict) and part.raw.get("type") == "redacted_thinking")
+        and not (isinstance(part.raw, dict) and part.raw.get("signature"))
+    )
+
+
 def apply_loop_guard_soft_correction(
     request: InternalRequest,
     decision: LoopGuardDecision,
@@ -592,28 +659,56 @@ def apply_loop_guard_soft_correction(
     """Append a tail nudge without stripping tools; optionally strip unsigned duplicate reasoning."""
     cfg = config or load_loop_guard_config()
     stripped = 0
-    if cfg.strip_duplicate_reasoning and decision.matched_message_indexes:
+    if (
+        cfg.strip_duplicate_reasoning
+        and decision.rule == RULE_REPEATED_REASONING
+        and decision.reasoning_hash
+        and decision.matched_message_indexes
+    ):
+        target_hash = decision.reasoning_hash
         for idx in decision.matched_message_indexes:
             if not (0 <= idx < len(request.messages)):
                 continue
             msg = request.messages[idx]
             if msg.role != "assistant" or not msg.parts:
                 continue
-            kept: list[InternalPart] = []
-            removed_here = 0
-            for part in msg.parts:
-                if (
-                    part.kind == "reasoning"
-                    and not part.extensions.get("signature")
-                    and not part.extensions.get("redacted")
-                    and not (isinstance(part.raw, dict) and part.raw.get("type") == "redacted_thinking")
-                ):
-                    removed_here += 1
-                    continue
-                kept.append(part)
+            strippable_indexes = [
+                p_idx for p_idx, part in enumerate(msg.parts)
+                if _is_strippable_reasoning_part(part)
+            ]
+            if not strippable_indexes:
+                continue
+            combined_strippable = "\n".join(
+                msg.parts[p_idx].text for p_idx in strippable_indexes if msg.parts[p_idx].text
+            )
+            if _hash_reasoning_text(combined_strippable) == target_hash:
+                to_strip = set(strippable_indexes)
+            else:
+                to_strip = {
+                    p_idx
+                    for p_idx in strippable_indexes
+                    if _hash_reasoning_text(msg.parts[p_idx].text) == target_hash
+                }
+            if not to_strip:
+                continue
+            kept = [part for p_idx, part in enumerate(msg.parts) if p_idx not in to_strip]
             # Only strip when at least one non-reasoning part remains, keeping
             # Anthropic/OpenAI assistant turns structurally valid.
-            if removed_here and kept:
+            if any(part.kind != "reasoning" for part in kept):
+                has_tool_calls = any(part.kind == "tool_call" for part in kept)
+                has_remaining_reasoning = any(part.kind == "reasoning" and part.text for part in kept)
+                if has_tool_calls and not has_remaining_reasoning:
+                    # Keep a short non-repeating placeholder on tool-call turns so
+                    # thinking-enabled OpenAI-compatible upstreams (DeepSeek/Kimi/Qwen)
+                    # neither reject missing reasoning_content nor have thinking
+                    # silently disabled by proxy._internal_for_target_attempt.
+                    kept.insert(
+                        0,
+                        reasoning_part(
+                            STRIPPED_REASONING_PLACEHOLDER,
+                            extensions={"loop_guard_stripped": True},
+                        ),
+                    )
                 msg.parts = kept
                 stripped += 1
 
