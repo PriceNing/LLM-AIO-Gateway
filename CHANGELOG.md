@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-06
+
+### Added
+- **跨轮死循环熔断器（`app/core/loop_guard.py`）**：默认启用（`loop_guard_enabled=True`），无状态扫描最后一个真实 `user` 消息之后、受上界约束的近期助手/工具轮次（自动忽略 `tool_result` 载体与网关纠偏消息），提供三道互补规则：
+  - **规则 1（连环相同调用 `consecutive_tool_repeat`）**：连续重复相同 `(tool_name, 规范化 arguments)` 且对应 `tool_result` 哈希未变化（软 4 / 硬 6）；轮询类命令只要输出变化即豁免。
+  - **规则 2（交替震荡窗口 `oscillating_tool_loop`）**：最近 8 轮窗口内同一 `(tool_name, arguments, result_hash)` 累计达标（软 4 / 硬 6），拦截 A→B→A→B 交替循环。
+  - **规则 3（思考块逐字复读 `repeated_reasoning`）**：最近 5 轮窗口内规范化空白后完全一致且长度 ≥ 32 字符的非空思考内容重复达标（软 3 / 硬 5）；支持客户端回传及按 `tool_call_id` 缓存的思考内容，并排除仅来自 `conv_fallback` 的注入以防自触发。
+- **两级非破坏性处置（永不调用 `strip_tools()`）**：
+  - **软纠偏**：保留 `tools` 与前缀 KV 缓存，在请求末尾追加简短纠偏提示，并可选剥离命中历史中的未签名重复 `reasoning_content`（严格保留带签名的 Anthropic `thinking` / `redacted_thinking` 块，且不干扰图像桥接的用户意图提取）。
+  - **硬熔断**：达到硬阈值时不再请求上游，由网关直接合成合法的正常结束文本响应（`finish_reason="stop"` / Anthropic `stop_reason="end_turn"`），全面覆盖 `/chat/completions`、`/messages` 与 `/responses`（含原生与 compat 路径、流式 SSE 与非流式 JSON）。
+- **可观测性与热更新配置**：软纠偏与硬熔断均记录结构化 `WARNING` 日志并写入 `request_logs.details.loop_guard`；`app/config.py`、`config.example.json` 与 `app/core/settings_schema.py` 新增全套可热更新的 `loop_guard_*` 配置项；Web 管理页设置文案与请求详情弹窗同步展示死循环熔断信息。
+
+### Tests
+- 新增 `tests/test_loop_guard.py`（21 个单元测试与端到端路由回归用例），覆盖正常长链路/轮询变化豁免、规则 1–3 检测、短思考/窗口边界、软纠偏与签名保护、以及三大协议流式/非流式硬熔断；全量 **1318 passed**（较 0.15.2 +21）。
+
 ## [0.15.2] - 2026-12-06
 
 ### Fixed
