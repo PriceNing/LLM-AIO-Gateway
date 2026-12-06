@@ -181,6 +181,10 @@ _META: dict[str, dict] = {
         "group": "security", "unit": "bool",
         "danger": {"when": "true", "key": "settings.danger.privateDownload"},
     },
+    "url_guard_require_resolvable": {
+        "group": "security", "unit": "bool",
+        "hint": "settings.hint.urlGuardRequireResolvable",
+    },
     "session_ttl_hours": {"group": "security", "unit": "hours", "min": 1, "max": 720},
     "login_attempt_limit": {"group": "security", "unit": "count", "min": 1, "max": 1000},
     "login_attempt_window_seconds": {"group": "security", "unit": "seconds", "min": 10, "max": 86_400},

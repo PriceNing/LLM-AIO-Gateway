@@ -29,7 +29,7 @@ The current proxy core is built around a provider-neutral internal representatio
 
 ### Requirements
 
-- Python 3.10+
+- Python 3.10-3.12 (not 3.13: the pinned `litellm==1.83.14` relies on `imghdr`, removed in Python 3.13; at startup a WARNING is logged when the runtime litellm version differs from the pin - it never blocks startup)
 - pip
 
 ### Manual Install
@@ -265,8 +265,11 @@ Important defaults:
 
 - Inbound bodies are capped by `RequestBodyLimitMiddleware` (`max_request_body_bytes`).
 - Upstream URLs pass through `app/services/url_guard.py`: non-http(s), cloud metadata, and reserved IP ranges are rejected; private networks are governed by `allow_private_upstream_hosts`.
-- Admin login throttling lives in `app/security.py` and is tuned by `login_attempt_*`.
-- The Anthropic and native Responses adapters reuse the shared HTTP connection pool in `app/services/http_pool.py`.
+- `allow_private_upstream_hosts` defaults to `true`: this gateway targets LAN/self-hosted inference, so private upstreams are allowed by default; cloud metadata addresses (`169.254.169.254` / `fd00:ec2::104` / `metadata.goog`) are always blocked independently and upstream requests never follow redirects. Set it to `false` for public deployments (see `url_guard_require_resolvable` in the Security group for the DNS-resolution hardening switch).
+- `request_log_capture_payloads` defaults to `true`: full request/response bodies (prompts and tool outputs included) are stored, with sensitive fields redacted per `request_log_redact_fields`; disable it (metadata-only) for privacy-sensitive setups.
+- `cors_allow_origins` ships as `["*"]` in the example config: restrict it to concrete origins for public deployments (top-level key, requires restart).
+- Admin login throttling lives in `app/security.py` and is tuned by `login_attempt_*` / `login_throttle_trusted_hops`.
+- Outbound calls reuse the shared HTTP connection pool in `app/services/http_pool.py` (Anthropic, native Responses, image backends/ComfyUI, discovery, model capability registry, admin connectivity tests); the pool key includes origin + timeout + redirect semantics, so SSRF-guarded no-follow paths never share a client with other configurations.
 
 ## Client-Visible Error Status Codes
 
@@ -344,7 +347,7 @@ Main code boundaries:
 pytest tests/ -q
 ```
 
-Expected current result: `1318 passed`.
+Expected current result: `1380 passed`.
 
 The client-error-mapping baseline (diff-corpus coherence / required path assertions / hardcoded-status whitelist / doc count consistency) is enforced by:
 

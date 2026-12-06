@@ -1830,7 +1830,7 @@ async def test_comfyui_saved_workflow_discovery(monkeypatch):
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def get(self, url, params=None):
+        async def get(self, url, params=None, headers=None):
             if params:
                 assert params == {"dir": "workflows", "recurse": "true"}
                 return httpx.Response(200, json=["krea2_demo.json", "folder/other.json", "notes.txt"], request=httpx.Request("GET", url))
@@ -1873,10 +1873,10 @@ async def test_comfyui_adapter_submits_polls_and_downloads(monkeypatch):
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             calls.append(("post", url, json))
             return httpx.Response(200, json={"prompt_id": "job-1"})
-        async def get(self, url, params=None):
+        async def get(self, url, params=None, headers=None):
             calls.append(("get", url, params))
             if url.endswith("/history/job-1"):
                 return httpx.Response(200, json={"job-1": {"status": {"completed": True}, "outputs": {"9": {"images": [{"filename": "result.png", "subfolder": "", "type": "output"}]}}}})
@@ -1908,10 +1908,10 @@ async def test_comfyui_adapter_repeats_jobs_when_workflow_has_no_batch_mapping(m
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             calls["post"] += 1
             return httpx.Response(200, json={"prompt_id": f"job-{calls['post']}"})
-        async def get(self, url, params=None):
+        async def get(self, url, params=None, headers=None):
             if "/history/" in url:
                 prompt_id = url.rsplit("/", 1)[-1]
                 return httpx.Response(200, json={prompt_id: {"status": {"completed": True}, "outputs": {"9": {"images": [{"filename": f"{prompt_id}.png"}]}}}})

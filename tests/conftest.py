@@ -22,3 +22,19 @@ def deterministic_dns(monkeypatch):
     monkeypatch.setattr(url_guard, "_resolve_addresses", lambda hostname: [])
     yield
     url_guard.clear_pinned_target_cache()
+
+
+@pytest.fixture(autouse=True)
+def isolated_http_pool():
+    """每个用例从空连接池开始（P2-5 调用点迁移后的测试隔离）。
+
+    共享池按 origin+超时驻留条目；不隔离的话，后一个用例会拿到前一个用例
+    mock 类创建的实例（大量用例全局 patch httpx.AsyncClient 并断言构造参数/
+    实例状态）。清空而非关闭：这些客户端多为 fake 或未发起请求的实例，
+    lifespan 关停时会统一处理真实客户端。
+    """
+    import app.services.http_pool as http_pool
+
+    http_pool._entries.clear()
+    yield
+    http_pool._entries.clear()

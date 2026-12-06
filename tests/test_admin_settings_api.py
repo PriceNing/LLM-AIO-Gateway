@@ -85,6 +85,23 @@ def test_put_writes_only_the_touched_key(admin_api):
     assert set(response.json()["applied"].values()) == {"applied"}
 
 
+def test_url_guard_require_resolvable_exposed_and_writable(admin_api):
+    """P2-3：安全分组里的 url_guard_require_resolvable 在设置 API 可读可写、写完即生效。"""
+    body = client.get("/admin/settings", headers=admin_api["headers"]).json()
+    item = next(i for i in body["items"] if i["key"] == "url_guard_require_resolvable")
+    assert item["group"] == "security"
+    assert item["default"] is False
+
+    response = client.put(
+        "/admin/settings", headers=admin_api["headers"],
+        json={"values": {"url_guard_require_resolvable": True}},
+    )
+    assert response.status_code == 200
+    # 只动这一个键；写入即可被 url_guard 读到（热生效）
+    assert _disk_defaults(admin_api["path"]) == {"url_guard_require_resolvable": True}
+    assert get_default("url_guard_require_resolvable") is True
+
+
 def test_put_takes_effect_without_restart(admin_api):
     client.put("/admin/settings", headers=admin_api["headers"],
                json={"values": {"reasoning_cache_ttl": 77}})

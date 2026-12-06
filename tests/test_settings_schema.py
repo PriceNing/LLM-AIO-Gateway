@@ -95,6 +95,23 @@ def test_string_list_normalisation():
         validate("request_log_redact_fields", [str(index) for index in range(100)])
 
 
+def test_url_guard_require_resolvable_is_declared_in_security_group():
+    """P2-3：该键必须在管理面板可见，分组与 allow_private_upstream_hosts 同属安全项。"""
+    entry = schema()["url_guard_require_resolvable"]
+    reference = schema()["allow_private_upstream_hosts"]
+    assert entry["group"] == reference["group"] == "security"
+    assert entry["type"] == "bool"
+    assert entry["default"] is False
+    # declared=True 才能拿到专属 label/hint；否则界面直出裸键名兼充说明
+    assert entry["declared"] is True
+    assert entry["hint"], "需要可读的 description（译文由 app.js i18n 提供）"
+    # 默认值不构成风险确认（无静态 danger），但开关本身必须可写且合法
+    assert settings_schema.danger_for("url_guard_require_resolvable", True) is None
+    assert settings_schema.danger_for("url_guard_require_resolvable", False) is None
+    assert validate("url_guard_require_resolvable", True) is True
+    assert validate("url_guard_require_resolvable", False) is False
+
+
 def test_url_validation_goes_through_url_guard():
     assert validate("model_registry_url", "https://openrouter.ai/api/v1/models").startswith("https://")
     for bad in ("http://169.254.169.254/latest/meta-data/", "file:///etc/passwd", "ftp://x/y", ""):

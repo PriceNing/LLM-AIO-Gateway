@@ -29,7 +29,7 @@ LLM AIO Gateway 是一个基于 FastAPI 的统一 LLM API 网关，用一个服�
 
 ### 环境要求
 
-- Python 3.10+
+- Python 3.10–3.12（不含 3.13：钉版 `litellm==1.83.14` 依赖 Python 3.13 已移除的 `imghdr`；启动时若运行时 litellm 版本与钉版不一致会记一条 WARNING，不阻断启动）
 - pip
 
 ### 手动安装
@@ -267,8 +267,11 @@ curl http://localhost:8000/v1/responses \
 
 - 入站请求体受 `RequestBodyLimitMiddleware` 限制（`max_request_body_bytes`）。
 - 上游 URL 通过 `app/services/url_guard.py` 验证：拒绝非 http(s)、云元数据地址与保留 IP 段；私网放行由 `allow_private_upstream_hosts` 控制。
-- 管理员登录走 `app/security.py` 的登录限流（`login_attempt_*`）。
-- Anthropic 与原生 Responses 适配器复用 `app/services/http_pool.py` 维护的共享 HTTP 连接池。
+- `allow_private_upstream_hosts` 默认 `true`：本项目定位局域网/自建推理网关，默认放行私网上游；云元数据地址（`169.254.169.254` / `fd00:ec2::104` / `metadata.goog`）无论开关都独立拦截，且对上游请求不跟随重定向。公网部署建议设为 `false`（需解析 DNS 的收紧策略见设置页安全分组的 `url_guard_require_resolvable`）。
+- `request_log_capture_payloads` 默认 `true`：完整记录请求/响应体（含 prompt 与工具输出），敏感字段按 `request_log_redact_fields` 脱敏；隐私敏感场景建议关闭（只记元数据）。
+- `cors_allow_origins` 示例默认 `["*"]`：公网部署应限制为具体来源（顶层配置，改后需重启）。
+- 管理员登录走 `app/security.py` 的登录限流（`login_attempt_*`、`login_throttle_trusted_hops`）。
+- 出站调用复用 `app/services/http_pool.py` 维护的共享 HTTP 连接池（Anthropic、原生 Responses、生图后端/ComfyUI、模型发现、能力注册表、管理连通性测试）；池键含 origin + 超时 + 重定向语义，默认不跟随重定向的 SSRF 防护路径不会与其他配置共享客户端。
 
 ## 客户端可见错误状态码
 
@@ -346,7 +349,7 @@ OpenAI 兼容提供商默认走 Chat Completions；仅在原生 Responses 能力
 pytest tests/ -q
 ```
 
-当前预期结果：`1318 passed`。
+当前预期结果：`1380 passed`。
 
 客户端错误映射收口基线（差分语料一致性 / 关键路径断言 / 写死状态码白名单 / 文档计数一致）已固化为：
 

@@ -6,6 +6,7 @@ import httpx
 from app.database import get_provider, update_provider, get_providers, get_db, merge_upstream_model_capabilities
 from app.adapters.responses import iter_sse_frames, responses_headers, responses_url, sse_payload
 from app.services.url_guard import pinned_request
+from app.services.http_pool import shared_client
 
 
 def model_list_urls(api_base: str, provider_type: str) -> list[str]:
@@ -189,7 +190,9 @@ async def discover_models(provider_id: str) -> list[dict]:
     provider_type = provider["provider_type"]
 
     last_error = None
-    async with httpx.AsyncClient() as client:
+    # P2-5：复用共享连接池。原写法是默认超时构造（全维度 5s），这里用等价的
+    # httpx.Timeout(5.0) 作为池键与构造参数；分页请求本就逐请求传 timeout=10.0。
+    async with shared_client(api_base, httpx.Timeout(5.0)) as client:
         for url in model_list_urls(api_base, provider_type):
             for headers in auth_headers(api_key, provider_type):
                 try:
@@ -331,7 +334,8 @@ async def check_provider_health(provider_id: str, timeout: float = 10.0) -> dict
     started = time.perf_counter()
     last_error = None
     attempts = []
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # P2-5：复用共享连接池（键为 provider api_base 的 origin + 超时）；构造仅 timeout，与原一致。
+    async with shared_client(provider.get("api_base", ""), timeout) as client:
         for url in model_list_urls(provider.get("api_base", ""), provider.get("provider_type", "openai")):
             for headers in auth_headers(provider.get("api_key", ""), provider.get("provider_type", "openai")):
                 attempt = {"url": url, "ok": False, "status_code": None, "model_count": 0, "error": ""}

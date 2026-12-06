@@ -1,0 +1,26 @@
+# 工程卫生配置（批次 3，P1-6 / P2-6）。本项目通过 requirements.txt 安装运行，
+# 版本单一真源是 app/__init__.py.__version__（tools/scripts/bump_version.py），
+# 故此处不重复声明打包元数据，只做 lint 与 Python 支持范围声明。
+
+[project]
+# 仅供工具链读取支持范围；本项目按 requirements.txt 安装，不通过 pyproject 发布。
+# 版本单一真源在 app/__init__.py（dynamic，避免与 bump_version.py 漂移）。
+name = "llm-aio-gateway"
+dynamic = ["version"]
+requires-python = ">=3.10,<3.13"
+
+[tool.ruff]
+# 支持范围：Python 3.10–3.12；钉版 litellm==1.83.14 依赖 Python 3.13 已移除的 imghdr。
+target-version = "py310"
+
+[tool.ruff.lint]
+# 聚焦真实错误：语法/运行时错误（E9）、逻辑问题（F63xxx，如 unreachable、if tuple）、
+# 缩进与比较结构错误（F7xxx）、未定义名字（F82xx）。
+# F401/F811/F841/F541 等历史噪音暂不纳入，避免顺手大规模改动无关历史文件。
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.ruff.lint.per-file-ignores]
+# except Exception as exc 块内定义的闭包引用 exc：Python 在 handler 结束时会删除该
+# 名字，ruff 对嵌套函数里的引用保守报 F821；这里的闭包均在 handler 体内被调用，
+# 运行期安全（tests 全绿），属已知误报类。
+"app/router/proxy.py" = ["F821"]

@@ -398,7 +398,7 @@ async def test_registry_fetch_failure_keeps_cache(temp_db, monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", _fake_registry_client(_REGISTRY_PAYLOAD))
     await model_registry.fetch_and_store_registry()
-    monkeypatch.setattr(httpx, "AsyncClient", BoomClient)
+    monkeypatch.setattr("app.services.model_registry.shared_client", BoomClient)  # P2-5 mock 同步：构造点已入池
     result = await model_registry.fetch_and_store_registry()
     assert result["status"] == "error"
     # 失败不清空既有缓存
@@ -421,7 +421,7 @@ async def test_registry_failure_backoff(temp_db, monkeypatch):
         async def __aexit__(self, *args):
             return False
 
-    monkeypatch.setattr(httpx, "AsyncClient", BoomClient)
+    monkeypatch.setattr("app.services.model_registry.shared_client", BoomClient)  # P2-5 mock 同步：构造点已入池
     assert model_registry.registry_needs_refresh() is True  # 从未尝试过 → 需要拉取
     result = await model_registry.fetch_and_store_registry()
     assert result["status"] == "error"
@@ -643,7 +643,7 @@ async def test_registry_fetch_enforces_size_limit(temp_db, monkeypatch):
                     return False
             return Ctx()
 
-    monkeypatch.setattr(httpx, "AsyncClient", BigClient)
+    monkeypatch.setattr("app.services.model_registry.shared_client", BigClient)  # P2-5 mock 同步：构造点已入池
     result = await model_registry.fetch_and_store_registry("https://registry.test/models")
     assert result["status"] == "error"
     assert "exceeds" in result["error"]
@@ -685,7 +685,7 @@ async def test_registry_fetch_enforces_redirect_limit(temp_db, monkeypatch):
                     return False
             return Ctx()
 
-    monkeypatch.setattr(httpx, "AsyncClient", RedirectClient)
+    monkeypatch.setattr("app.services.model_registry.shared_client", RedirectClient)  # P2-5 mock 同步：构造点已入池
     result = await model_registry.fetch_and_store_registry("https://registry.test/models")
     assert result["status"] == "error"
     assert "redirect" in result["error"]
@@ -823,7 +823,7 @@ def test_refresh_failure_mentions_disabled_state(temp_db, monkeypatch):
         async def __aexit__(self, *args):
             return False
 
-    monkeypatch.setattr(httpx, "AsyncClient", BoomClient)
+    monkeypatch.setattr("app.services.model_registry.shared_client", BoomClient)  # P2-5 mock 同步：构造点已入池
     monkeypatch.setattr(model_registry, "registry_enabled", lambda: False)
 
     r = client.post("/admin/models/registry/refresh", headers=temp_db["headers"])

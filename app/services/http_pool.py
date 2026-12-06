@@ -3,8 +3,9 @@
 Anthropic 与原生 Responses 适配器此前每个请求都 `async with httpx.AsyncClient(...)`，
 每次都要重新建立 TCP+TLS 连接；对直连上游这是可以省掉的固定延迟（P8）。
 
-这里按 (scheme+host+port, timeout) 作为键复用客户端：上游配置变更会自然产生
-新键，旧客户端在空闲超过 ``idle_ttl_seconds`` 后关闭。
+这里按 (scheme+host+port, timeout 签名, follow_redirects) 作为键复用客户端：上游配置
+变更会自然产生新键，旧客户端在空闲超过 ``idle_ttl_seconds`` 后关闭；重定向语义不同的
+调用点绝不共享同一个客户端（SSRF 防护依赖默认不跟随）。
 
 **引用计数是这套池的安全边界**：一个流式响应可能持续数分钟，期间它只在开始
 时取过一次客户端。若驱逐只看空闲时间，另一条管理请求新建客户端就会把在飞的
@@ -42,10 +43,27 @@ _entries: dict[str, _Entry] = {}
 _lock = asyncio.Lock()
 
 
-def _pool_key(base_url: str, timeout: float) -> tuple[str, float]:
+def _timeout_signature(timeout) -> str:
+    """把超时压成可哈希签名：数值直接归一，httpx.Timeout 等对象按维度展开。
+
+    不同超时语义不得共享同一个客户端；调用点传入的对象等价（同签名）才复用。
+    """
+    if isinstance(timeout, (int, float)):
+        return f"t={float(timeout)}"
+    try:
+        return f"c{timeout.connect},r{timeout.read},w{timeout.write},p{timeout.pool}"
+    except AttributeError:
+        return f"other:{timeout!r}"
+
+
+def _pool_key(base_url: str, timeout, follow_redirects: bool = False) -> tuple[str, str, bool]:
     parts = urlsplit(str(base_url or ""))
     port = parts.port or (443 if parts.scheme == "https" else 80)
-    return (f"{parts.scheme or 'https'}://{parts.hostname or ''}:{port}", float(timeout))
+    origin = f"{parts.scheme or 'https'}://{parts.hostname or ''}:{port}"
+    # follow_redirects 必须进池键：SSRF 防护路径依赖默认不跟随重定向，若与 True 的
+    # 调用点共享同一客户端会静默削弱重定向策略。请求级选项（headers/extensions）
+    # 不进键，因为它们逐请求传递、不影响客户端构造等价性。
+    return (origin, _timeout_signature(timeout), bool(follow_redirects))
 
 
 def _evict_locked(now: float, limit: int) -> list[httpx.AsyncClient]:
@@ -81,14 +99,18 @@ async def _safe_aclose(client: httpx.AsyncClient) -> None:
         _app_log.warning("[http_pool] client close failed: %s", exc)
 
 
-async def acquire(base_url: str, timeout: float) -> tuple[httpx.AsyncClient, str]:
+async def acquire(base_url: str, timeout, *, follow_redirects: bool = False) -> tuple[httpx.AsyncClient, str]:
     """取用客户端并登记引用；必须与 release 成对调用。"""
-    key = _pool_key(base_url, timeout)
+    key = _pool_key(base_url, timeout, follow_redirects)
     now = time.monotonic()
     async with _lock:
         entry = _entries.get(key)
         if entry is None:
-            entry = _Entry(client=httpx.AsyncClient(timeout=timeout), last_used=now)
+            construct_kwargs: dict = {"timeout": timeout}
+            # 仅在非默认值时显式传参，保持既有构造形态不变。
+            if follow_redirects:
+                construct_kwargs["follow_redirects"] = True
+            entry = _Entry(client=httpx.AsyncClient(**construct_kwargs), last_used=now)
             _entries[key] = entry
         entry.in_use += 1
         entry.last_used = now
@@ -129,21 +151,22 @@ async def release(key: str) -> None:
 
 
 @asynccontextmanager
-async def shared_client(base_url: str, timeout: float):
+async def shared_client(base_url: str, timeout, *, follow_redirects: bool = False):
     """Drop-in replacement for ``async with httpx.AsyncClient(timeout=...)``.
 
     退出时只归还引用，不关闭客户端；因此调用点无需重新缩进，也不会误关共享连接。
+    ``follow_redirects`` 参与池键，确保不同重定向语义的调用点绝不共享客户端。
     """
-    client, key = await acquire(base_url, timeout)
+    client, key = await acquire(base_url, timeout, follow_redirects=follow_redirects)
     try:
         yield client
     finally:
         await release(key)
 
 
-async def get_shared_client(base_url: str, timeout: float) -> httpx.AsyncClient:
+async def get_shared_client(base_url: str, timeout, *, follow_redirects: bool = False) -> httpx.AsyncClient:
     """不带引用的取用方式，仅供测试与无需长持有的路径使用。"""
-    client, _key = await acquire(base_url, timeout)
+    client, _key = await acquire(base_url, timeout, follow_redirects=follow_redirects)
     # 立即归还，避免调用方忘记 release 造成条目永久免于驱逐。
     await release(_key)
     return client

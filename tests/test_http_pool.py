@@ -183,3 +183,33 @@ async def test_stream_reference_is_released_when_consumer_abandons_generator(mon
     assert pool.in_use_count() == baseline + 1, "流进行中应持有引用"
     await events.aclose()
     assert pool.in_use_count() == baseline, "丢弃生成器后必须归还引用"
+
+
+# -- P2-5：调用点迁移后的池键隔离与复用 --
+
+@pytest.mark.asyncio
+async def test_follow_redirects_isolates_pool_entries():
+    """不同 follow_redirects 语义的调用点绝不共享同一个客户端（SSRF 防护边界）。"""
+    no_redirect = await pool.get_shared_client("https://ssrf.example/v1", 30)
+    redirecting = await pool.get_shared_client("https://ssrf.example/v1", 30, follow_redirects=True)
+    assert no_redirect is not redirecting
+    assert no_redirect.follow_redirects is False, "默认不跟随重定向的防护路径不能被稀释"
+    assert redirecting.follow_redirects is True
+    again_no_redirect = await pool.get_shared_client("https://ssrf.example/v1", 30)
+    assert again_no_redirect is no_redirect, "同 origin+超时+重定向语义必须稳定复用"
+    assert pool.shared_client_pool_size() == 2
+
+
+@pytest.mark.asyncio
+async def test_complex_timeout_signature_stable_and_segregated():
+    """复合 httpx.Timeout 参与池键：等价对象命中同一条目，不等价的分槽互不串用。"""
+    import httpx
+
+    first = await pool.get_shared_client("https://poll.example/v1", httpx.Timeout(60, connect=15))
+    same = await pool.get_shared_client("https://poll.example/v1", httpx.Timeout(60, connect=15))
+    assert first is same
+    different_connect = await pool.get_shared_client("https://poll.example/v1", httpx.Timeout(60, connect=9))
+    assert different_connect is not first
+    plain_number = await pool.get_shared_client("https://poll.example/v1", 60)
+    assert plain_number is not first, "数值超时与复合 Timeout 语义不同，不得互相顶替"
+    assert pool.shared_client_pool_size() == 3

@@ -37,6 +37,7 @@ from app.core.text import mask_key
 from app.core.types import InternalMessage, InternalRequest, text_part
 from app.router.auth import require_admin_session
 from app.services.discovery import refresh_provider_models, refresh_all_providers, check_provider_health, check_all_provider_health
+from app.services.http_pool import shared_client
 from app.services.lite_llm import create_chat_completion, get_available_models
 from app.services.routing_targets import provider_for_log, resolve_provider
 from app.router.proxy import (
@@ -376,7 +377,8 @@ async def _run_preprocessor_test(preprocessor_id: str) -> dict:
         "max_tokens": min(int(preprocessor.get("max_tokens") or 128), 128),
         "temperature": 0,
     }
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # P2-5：复用共享连接池（键为测试 URL 的 origin + 超时）；构造参数与旧写法一致。
+    async with shared_client(_preprocessor_test_url(api_base), timeout) as client:
         # 管理员连通性测试同样走请求时钉 IP（bug-2026-10-05 R-1）。
         from app.services.url_guard import pinned_request
         target = await pinned_request(_preprocessor_test_url(api_base), field="preprocessor_api_base")
@@ -837,7 +839,10 @@ async def fetch_preprocessor_models(body: dict,
     urls = model_list_urls(api_base, "openai")
     headers_list = auth_headers(api_key, "openai")
     last_error = ""
-    async with httpx.AsyncClient(timeout=10) as client:
+    # P2-5：同一组候选 URL 共享一个池化客户端（构造仅 timeout，与原一致）；
+    # headers/extensions 均逐请求传递。若后续给本调用点加 follow_redirects，需显式
+    # 传入以隔离池键（见 http_pool._pool_key 注释）。
+    async with shared_client(urls[0], 10) as client:
         from app.services.url_guard import pinned_request
         for url in urls:
             for h in headers_list:

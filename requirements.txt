@@ -1,4 +1,6 @@
 fastapi>=0.109.0,<1.0
+# starlette 被直接 import（app/core/body_limit.py 等）；范围需覆盖 FastAPI >=0.109 的依赖窗口。
+starlette>=0.35.0,<1.0
 uvicorn[standard]>=0.27.0,<1.0
 pydantic>=2.5.0,<3.0
 litellm==1.83.14

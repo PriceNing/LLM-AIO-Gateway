@@ -349,7 +349,11 @@ async def generate_images(config: dict, *, prompt: str, model: str | None = None
         64 * 1024,
         min(100 * 1024 * 1024, int(config.get("result_max_bytes") or 25 * 1024 * 1024)),
     )
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # P2-5：复用共享连接池（键为请求 URL 的 origin + 超时）；构造参数与旧写法
+    # 完全一致（仅 timeout），headers 已是逐请求传递。
+    from app.services.http_pool import shared_client as _shared_client
+
+    async with _shared_client(images_url(config.get("api_base") or ""), timeout) as client:
         response = None
         attempts = 0
         # 请求时钉 IP：生图后端同样是管理员配置的上游（bug-2026-10-05 R-1）。

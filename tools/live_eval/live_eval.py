@@ -167,7 +167,9 @@ def missing_reachable_cells(matrix: dict[str, dict[str, int]]) -> list[tuple[str
 
 def print_coverage_matrix(matrix: dict[str, dict[str, int]]) -> None:
     print("\nProtocol coverage matrix (client endpoint -> observed upstream protocol):")
-    print(f"  {'client \\ upstream':24}" + "".join(f"{up:>18}" for up in UPSTREAM_PROTOCOLS))
+    # f-string 表达式内反斜杠是 Python 3.12 才解禁的语法；支持范围含 3.10，提出去写。
+    _matrix_label = "client \\ upstream"
+    print("  " + f"{_matrix_label:24}" + "".join(f"{up:>18}" for up in UPSTREAM_PROTOCOLS))
     for ep in ("chat_completions", "completions", "messages", "responses"):
         row = matrix.get(ep, {})
         cells = "".join(f"{(str(row.get(up, 0)) if row.get(up) else '-'):>18}" for up in UPSTREAM_PROTOCOLS)

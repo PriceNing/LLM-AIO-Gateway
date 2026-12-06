@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from app.config import get_default
+from app.services.http_pool import shared_client
 from app.services.logger import get_logger
 
 _app_log = get_logger("app")
@@ -210,7 +211,9 @@ async def fetch_and_store_registry(url: str | None = None, *, timeout: float = 2
     url = (url or _registry_url()).strip()
     async with _fetch_lock_for_loop():
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            # P2-5：复用共享连接池（键为注册表 URL 的 origin + 超时）；构造仅 timeout。
+            # 手动重定向跳在同一客户端上跨主机名执行，语义不变（见 _get_with_guard）。
+            async with shared_client(url, timeout) as client:
                 body = await _get_with_guard(client, url)
             entries, err_reason = await asyncio.to_thread(_parse_registry_payload, body)
         except Exception as exc:

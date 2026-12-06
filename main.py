@@ -105,6 +105,9 @@ async def lifespan(app: FastAPI):
     logger = get_logger("app")
     runtime_applied = apply_runtime_config()
     logger.info("[runtime_config] startup applied=%s", runtime_applied)
+    # 启动期依赖版本自检（P1-6）：只告警不阻断，环境差异留给运维处置。
+    from app.core.version_check import check_litellm_version
+    check_litellm_version()
     stop_maintenance = asyncio.Event()
 
     async def _maintenance_loop():

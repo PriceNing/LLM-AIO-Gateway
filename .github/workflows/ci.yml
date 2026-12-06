@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pin GitHub-hosted JS actions to Node 24 before June 16, 2026 cutover
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  test:
+    name: lint and tests (${{ matrix.python-version }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 支持范围 3.10–3.12；不含 3.13（litellm 钉版依赖已被移除的 imghdr）。
+        python-version: ["3.12", "3.10"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest pytest-asyncio ruff
+
+      - name: Ruff
+        run: ruff check .
+
+      - name: Run test suite
+        run: pytest -q
+
+      - name: Error mapping gate
+        run: python tools/scripts/check_error_mapping.py --skip-counts

@@ -12,6 +12,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from app.services.http_pool import shared_client
 from app.services.logger import get_logger
 
 _app_log = get_logger("app")
@@ -41,8 +42,15 @@ async def list_saved_workflows(api_base: str, *, api_key: str = "", timeout: int
     headers = _headers({"api_key": api_key})
     target = await pinned_request(f"{base}/api/userdata", field="comfyui_api_base")
     request_kwargs = {"extensions": target.extensions} if target.extensions else {}
-    async with httpx.AsyncClient(timeout=max(1, min(60, int(timeout))), headers={**headers, **target.headers}) as client:
-        response = await client.get(target.url, params={"dir": "workflows", "recurse": "true"}, **request_kwargs)
+    # P2-5：复用共享连接池（键为同一 origin+超时）；headers 改为逐请求传递，
+    # 避免把调用点专属状态写进可被复用的客户端构造。
+    async with shared_client(base, max(1, min(60, int(timeout)))) as client:
+        response = await client.get(
+            target.url,
+            params={"dir": "workflows", "recurse": "true"},
+            headers={**headers, **target.headers},
+            **request_kwargs,
+        )
         response.raise_for_status()
         body = response.json()
     if not isinstance(body, list):
@@ -57,8 +65,9 @@ async def load_saved_workflow(api_base: str, workflow_name: str, *, api_key: str
     headers = _headers({"api_key": api_key})
     target = await pinned_request(workflow_userdata_url(api_base, workflow_name), field="comfyui_api_base")
     request_kwargs = {"extensions": target.extensions} if target.extensions else {}
-    async with httpx.AsyncClient(timeout=max(1, min(60, int(timeout))), headers={**headers, **target.headers}) as client:
-        response = await client.get(target.url, **request_kwargs)
+    # P2-5：同上，连接池按 origin+超时分组，headers 逐请求传。
+    async with shared_client(workflow_userdata_url(api_base, workflow_name), max(1, min(60, int(timeout)))) as client:
+        response = await client.get(target.url, headers={**headers, **target.headers}, **request_kwargs)
         response.raise_for_status()
         body = response.json()
     if not isinstance(body, dict):
@@ -360,8 +369,10 @@ async def generate_comfyui_images(
     target = await pinned_request(f"{base}/prompt", field="comfyui_api_base")
     request_kwargs = {"extensions": target.extensions} if target.extensions else {}
     client_headers = {**_headers(config), **target.headers}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(min(timeout, 60), connect=min(timeout, 15)), headers=client_headers) as client:
-        response = await client.post(target.rewrite_url(f"{base}/prompt"), json={"prompt": workflow, "client_id": client_id}, **request_kwargs)
+    # P2-5：提交 + 轮询 + 取图整段跑在共享客户端上（引用计数保证在用期间不会被驱逐）；
+    # 构造参数只有超时（参与池键），headers 改为每次请求显式传递。
+    async with shared_client(f"{base}/prompt", httpx.Timeout(min(timeout, 60), connect=min(timeout, 15))) as client:
+        response = await client.post(target.rewrite_url(f"{base}/prompt"), headers=client_headers, json={"prompt": workflow, "client_id": client_id}, **request_kwargs)
         if response.status_code >= 400:
             raise ImageBackendHTTPError(response.status_code, response.text[:1000].strip())
         try:
@@ -376,7 +387,7 @@ async def generate_comfyui_images(
 
         history_item: dict[str, Any] | None = None
         while time.monotonic() - started < timeout:
-            history_response = await client.get(target.rewrite_url(f"{base}/history/{prompt_id}"), **request_kwargs)
+            history_response = await client.get(target.rewrite_url(f"{base}/history/{prompt_id}"), headers=client_headers, **request_kwargs)
             if history_response.status_code >= 400:
                 raise ImageBackendHTTPError(history_response.status_code, history_response.text[:1000].strip())
             body = history_response.json()
@@ -410,7 +421,7 @@ async def generate_comfyui_images(
             filename = str(descriptor.get("filename") or "")
             if not filename:
                 continue
-            image_response = await client.get(target.rewrite_url(f"{base}/view"), params={
+            image_response = await client.get(target.rewrite_url(f"{base}/view"), headers=client_headers, params={
                 "filename": filename,
                 "subfolder": str(descriptor.get("subfolder") or ""),
                 "type": str(descriptor.get("type") or "output"),
