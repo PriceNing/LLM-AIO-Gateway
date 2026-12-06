@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-07
+
+### Fixed
+- **`loop_guard` 注入自触发、跨会话思考串流与软纠偏误删修复（批次 1）**：
+  - 加固 `reasoning_tool_cache` / `reasoning_tool_global_cache` 与思考注入来源标记，避免 `tool_map` / 回退注入造成规则 3 自触发，同时隔离跨会话思考内容串流风险；
+  - 精确限定软纠偏时的重复思考剥离范围，仅剥离命中复读的未签名重复思考块，保留非重复思考及带签名块，并修复 Anthropic SSE 相关流式处理边界。
+- **`loop_guard` 性能与协议/观测边界加固（批次 2）**：
+  - 大载荷工具参数与结果改为受上界约束的采样哈希，避免超大 JSON/文本反复整段序列化拖慢请求；
+  - `settings_schema` 新增跨键约束校验（如软/硬阈值大小关系与窗口上下界），并在 `/admin/settings` API 统一拦截非法跨键组合；
+  - 强制 `tool_choice` 指向已被策略约束的非法场景时明确返回 `400`，不再静默异常或误报 500；
+  - `loop_guard` 硬熔断终态归入 `rejected` 统计口径（`app/core/outcome.py`），提升指标与日志一致性；
+  - 修复 `/responses` 路径二段式观测与详情记录，确保原生/兼容转发与熔断详情完整落盘。
+
+### Added / Changed
+- **工程卫生、CI 与连接池复用（批次 3）**：
+  - 新增 GitHub Actions CI 工作流（`.github/workflows/ci.yml`），在 Python 3.10 与 3.12 上自动执行 `ruff check .`、`pytest -q` 与 `check_error_mapping.py --skip-counts`；
+  - 新增 `pyproject.toml` 声明 Python 支持范围（`>=3.10,<3.13`）与 `ruff` 基础规则（`E9`/`F63`/`F7`/`F82`）；
+  - 新增启动期 `litellm` 钉版自检（`app/core/version_check.py`，接入 `main.py` lifespan，不匹配仅记录 WARNING 不阻断启动）；
+  - 将 `comfyui`、`imagegen`、`discovery`、`model_registry` 及管理端探测统一接入共享 `http_pool` 复用与生命周期管理；
+  - 同步 `config.example.json`、前后端设置文案、`README.md` / `README_en.md` 安全与部署说明。
+
+### Tests
+- 扩展 `tests/test_loop_guard.py`、`tests/test_admin_settings_api.py`、`tests/test_http_pool.py`、`tests/test_outcome.py`、`tests/test_protocol_adapter_fixes.py`、`tests/test_proxy_messages.py`、`tests/test_settings_schema.py` 等回归测试，并新增 `tests/test_batch3_hygiene.py`；全量 **1380 passed**（较 0.15.3 +62）。
+
 ## [0.15.3] - 2026-12-06
 
 ### Added
