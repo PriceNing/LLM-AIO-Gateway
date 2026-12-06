@@ -68,6 +68,46 @@ _META: dict[str, dict] = {
         "group": "tools", "unit": "count", "min": 0, "max": 1000,
         "hint": "settings.hint.toolOnlyLimit",
     },
+    "loop_guard_enabled": {
+        "group": "tools", "unit": "bool",
+        "hint": "settings.hint.loopGuardEnabled",
+    },
+    "loop_guard_repeat_soft": {
+        "group": "tools", "unit": "count", "min": 0, "max": 50,
+        "hint": "settings.hint.loopGuardRepeatSoft",
+    },
+    "loop_guard_repeat_hard": {
+        "group": "tools", "unit": "count", "min": 0, "max": 100,
+        "hint": "settings.hint.loopGuardRepeatHard",
+    },
+    "loop_guard_window_size": {
+        "group": "tools", "unit": "count", "min": 2, "max": 50,
+        "hint": "settings.hint.loopGuardWindowSize",
+    },
+    "loop_guard_window_soft": {
+        "group": "tools", "unit": "count", "min": 0, "max": 50,
+        "hint": "settings.hint.loopGuardWindowSoft",
+    },
+    "loop_guard_window_hard": {
+        "group": "tools", "unit": "count", "min": 0, "max": 100,
+        "hint": "settings.hint.loopGuardWindowHard",
+    },
+    "loop_guard_reasoning_window": {
+        "group": "tools", "unit": "count", "min": 2, "max": 20,
+        "hint": "settings.hint.loopGuardReasoningWindow",
+    },
+    "loop_guard_reasoning_soft": {
+        "group": "tools", "unit": "count", "min": 0, "max": 20,
+        "hint": "settings.hint.loopGuardReasoningSoft",
+    },
+    "loop_guard_reasoning_hard": {
+        "group": "tools", "unit": "count", "min": 0, "max": 50,
+        "hint": "settings.hint.loopGuardReasoningHard",
+    },
+    "loop_guard_strip_duplicate_reasoning": {
+        "group": "tools", "unit": "bool",
+        "hint": "settings.hint.loopGuardStripReasoning",
+    },
     "repair_tool_leaks": {
         "group": "tools", "unit": "bool",
         "hint": "settings.hint.repairToolLeaks",

@@ -853,6 +853,13 @@ Object.assign(I18N.zh, {
     'stats.tps': 'TPS',
     'stats.duration': '耗时',
     'stats.generationTime': '生成耗时',
+    'stats.loopGuardInfo': '死循环熔断',
+    'stats.loopGuardAction': '熔断动作',
+    'stats.loopGuardRule': '触发规则',
+    'stats.loopGuardMatches': '重复次数',
+    'stats.loopGuardTool': '重复工具',
+    'stats.loopGuardPreview': '重复内容预览',
+    'stats.loopGuardStrippedReasoning': '清理重复思考轮数',
     'testResult.title': '测试结果',
     'testResult.status': '状态',
     'testResult.latency': '延迟',
@@ -921,6 +928,13 @@ Object.assign(I18N.en, {
     'stats.tps': 'TPS',
     'stats.duration': 'Duration',
     'stats.generationTime': 'Generation Time',
+    'stats.loopGuardInfo': 'Loop Guard',
+    'stats.loopGuardAction': 'Action',
+    'stats.loopGuardRule': 'Triggered Rule',
+    'stats.loopGuardMatches': 'Repeat Count',
+    'stats.loopGuardTool': 'Repeated Tool',
+    'stats.loopGuardPreview': 'Matched Preview',
+    'stats.loopGuardStrippedReasoning': 'Stripped Reasoning Turns',
     'testResult.title': 'Test Result',
     'testResult.status': 'Status',
     'testResult.latency': 'Latency',
@@ -3451,9 +3465,29 @@ function showRequestDetail(index) {
         ];
     }
 
+    var loopGuardRows = [];
+    var lgAction = entry.loop_guard_action || details.loop_guard_action;
+    if (lgAction) {
+        var lgCount = detailPick(entry.loop_guard_count, details.loop_guard_count);
+        var lgThreshold = detailPick(entry.loop_guard_threshold, details.loop_guard_threshold);
+        var lgWindow = detailPick(entry.loop_guard_window, details.loop_guard_window);
+        var lgMatches = (lgCount !== undefined && lgCount !== null && lgCount !== '')
+            ? String(lgCount) + (lgThreshold ? '/' + String(lgThreshold) : '') + (lgWindow ? ' (W=' + String(lgWindow) + ')' : '')
+            : '';
+        loopGuardRows = [
+            detailRow(t('stats.loopGuardAction') || 'Action', lgAction),
+            detailRow(t('stats.loopGuardRule') || 'Triggered Rule', entry.loop_guard_rule || details.loop_guard_rule),
+            detailRow(t('stats.loopGuardMatches') || 'Repeat Count', lgMatches),
+            detailRow(t('stats.loopGuardTool') || 'Repeated Tool', entry.loop_guard_tool_name || details.loop_guard_tool_name),
+            detailRow(t('stats.loopGuardPreview') || 'Matched Preview', entry.loop_guard_preview || details.loop_guard_preview),
+            detailRow(t('stats.loopGuardStrippedReasoning') || 'Stripped Reasoning Turns', detailPick(entry.loop_guard_stripped_reasoning, details.loop_guard_stripped_reasoning))
+        ];
+    }
+
     document.getElementById('modalContent').innerHTML = '<h3>' + escHtml(t('stats.requestDetails') || 'Request Details') + '</h3><div class="request-detail-view">' +
         '<div class="detail-status-line"><span class="badge ' + requestStatusClass(entry) + '">' + escHtml(requestStatusLabel(entry)) + '</span><span class="mono">' + escHtml(entry.endpoint || '') + '</span></div>' +
         detailSection(t('stats.basicInfo') || 'Basic', basicRows) +
+        (loopGuardRows.length ? detailSection(t('stats.loopGuardInfo') || 'Loop Guard', loopGuardRows) : '') +
         (imageRows.length ? detailSection(t('stats.imageInfo') || 'Image Generation', imageRows) : '') +
         detailSection(t('stats.routingInfo') || 'Routing / Fallback', routeRows) +
         detailSection(t('stats.errorInfo') || 'Error', errorRows) +
@@ -4577,6 +4611,16 @@ Object.assign(I18N.zh, {
     'settings.hint.reasoningMaxTokens': '客户端未指定输出上限且路由到的模型声明 supports_reasoning 时注入的上限，思考内容与最终答案共用同一个 completion 预算，只抬高未指定的默认值、不会压低客户端显式传入的值。',
     'settings.hint.minImageMaxTokens': '视觉请求的最低输出预算：模型生效上限小于它时会被抬到该值，避免图片描述被截断。',
     'settings.hint.toolOnlyLimit': '连续"只调工具、不给文本答案"的轮数上限：超过后会在下一轮剥离请求的 tools 参数以强制收敛，0 = 关闭（默认）。长链路 Agent 正常任务容易连续执行数十轮工具调用，仅在需要限制异常工具死循环时再设为正整数。',
+    'settings.hint.loopGuardEnabled': '开启跨轮死循环熔断器：仅扫描最后一条真实 user 消息之后的历史，不剥离 tools（保护前缀 KV 缓存），先后触发末尾软纠偏与网关合成硬熔断。',
+    'settings.hint.loopGuardRepeatSoft': '规则 1（连环相同调用）软纠偏阈值：最近连续 N 轮出现完全相同的工具名、归一化参数及相同工具结果哈希时追加末尾纠偏提示，0 = 关闭规则 1 软纠偏。',
+    'settings.hint.loopGuardRepeatHard': '规则 1（连环相同调用）硬熔断阈值：达到该连续次数时不再请求上游，由网关直接合成正常结束回复交还控制权，0 = 关闭规则 1 硬熔断。',
+    'settings.hint.loopGuardWindowSize': '规则 2（交替震荡窗口）滑窗轮数 W：检查最近 W 个工具回合内是否反复出现同一“(工具, 参数, 结果)”组合，拦截 A→B→A→B 震荡。',
+    'settings.hint.loopGuardWindowSoft': '规则 2（交替震荡）软纠偏次数 M：最近 W 轮内同一调用及结果累计达到 M 次时触发末尾软纠偏，0 = 关闭规则 2 软纠偏。',
+    'settings.hint.loopGuardWindowHard': '规则 2（交替震荡）硬熔断次数：扩展窗内累计达到该次数且当前仍处于震荡态时触发硬熔断，0 = 关闭规则 2 硬熔断。',
+    'settings.hint.loopGuardReasoningWindow': '规则 3（思考复读）滑窗轮数：检查最近 N 个助手回合中是否出现归一化空白后完全一致的非空思考内容。',
+    'settings.hint.loopGuardReasoningSoft': '规则 3（思考复读）软纠偏次数：窗口内相同非空思考累计达到该次数时触发软纠偏，专门拦截参数微调但思考抄写锁死的循环，0 = 关闭规则 3 软纠偏。',
+    'settings.hint.loopGuardReasoningHard': '规则 3（思考复读）硬熔断次数：扩展思考窗内累计复读达到该次数时直接合成硬熔断回复，0 = 关闭规则 3 硬熔断。',
+    'settings.hint.loopGuardStripReasoning': '软纠偏时移除命中重复历史轮次上的无签名重复 reasoning_content，打断注意力归纳头复读锁死；仅改历史不删 tools。',
     'settings.hint.repairToolLeaks': '开启后会把上游泄漏到正文里的工具调用片段修复成结构化消息；关闭则原样透传给客户端。',
     'settings.hint.thinkingBudget': 'Anthropic 思考模式的 token 预算；与最终答案共用同一个 completion 预算，调高它会压缩答案空间。',
     'settings.hint.streamIdleTimeout': '流式块间空闲超时：只在已向客户端产出首个可见输出之后计时，上游连续静默超过该值即判定连接已死并报错。与 provider 的请求超时分工：后者管首字之前（冷 prefill 静默，需要调高），本项管产出开始之后的死连接，因此可以设得远小于它。0 = 关闭（保持旧行为）。',
@@ -4667,6 +4711,16 @@ Object.assign(I18N.en, {
     'settings.hint.reasoningMaxTokens': 'Ceiling injected when the client sends no output limit and the routed model declares supports_reasoning. Thinking content and the final answer share the same completion budget, so this only raises the unspecified default and never lowers an explicit client value.',
     'settings.hint.minImageMaxTokens': 'Minimum output budget for vision requests: an effective ceiling below this value is raised to it so image descriptions are not truncated.',
     'settings.hint.toolOnlyLimit': 'Maximum consecutive turns that only call tools without text output: exceeding it strips tools from the next request to force a text reply. 0 = disabled (default). Long-running agent tasks routinely execute dozens of consecutive tool turns, so only set a positive integer when you need to cap runaway tool loops.',
+    'settings.hint.loopGuardEnabled': 'Enable the cross-turn loop guard: inspects only turns after the last genuine user message, never strips tools (preserving prefix KV cache), and applies tail soft-correction before hard circuit-breaking.',
+    'settings.hint.loopGuardRepeatSoft': 'Rule 1 (consecutive repeat) soft threshold: append a tail nudge when the latest N consecutive turns invoke the exact same tool/arguments and receive unchanged tool results. 0 = off.',
+    'settings.hint.loopGuardRepeatHard': 'Rule 1 (consecutive repeat) hard threshold: short-circuit without calling upstream and synthesize a graceful stop response after this many consecutive repeats. 0 = off.',
+    'settings.hint.loopGuardWindowSize': 'Rule 2 (oscillating loop) sliding window W: inspect the last W tool turns to catch alternating A->B->A->B cycles with identical tool results.',
+    'settings.hint.loopGuardWindowSoft': 'Rule 2 (oscillating loop) soft threshold M: trigger soft correction when the latest call+result repeats >= M times within window W. 0 = off.',
+    'settings.hint.loopGuardWindowHard': 'Rule 2 (oscillating loop) hard threshold: trigger hard circuit-break when cumulative repeats reach this count across the extended oscillation window. 0 = off.',
+    'settings.hint.loopGuardReasoningWindow': 'Rule 3 (repeated reasoning) sliding window: inspect the last N assistant turns for verbatim identical non-empty thinking after whitespace normalization.',
+    'settings.hint.loopGuardReasoningSoft': 'Rule 3 (repeated reasoning) soft threshold: nudge when identical thinking repeats >= N times (catches tweaked commands with copy-locked reasoning). 0 = off.',
+    'settings.hint.loopGuardReasoningHard': 'Rule 3 (repeated reasoning) hard threshold: trigger hard circuit-break after this many verbatim thinking repeats. 0 = off.',
+    'settings.hint.loopGuardStripReasoning': 'During soft correction, remove unsigned duplicate reasoning_content from matched loop turns to break attention copy-lock while keeping tools intact.',
     'settings.hint.repairToolLeaks': 'Repairs tool-call fragments leaked into upstream text back into structured messages. When off they are passed through to the client as-is.',
     'settings.hint.thinkingBudget': 'Token budget for Anthropic thinking mode. It shares the same completion budget as the final answer, so raising it compresses the answer.',
     'settings.hint.streamIdleTimeout': 'Idle timeout for streaming responses, measured only after the first client-visible output: that much consecutive upstream silence means the connection is dead, so the request fails as an upstream timeout. It splits duties with the provider request timeout, which covers the pre-first-token phase (cold prefill silence) and needs to stay high; this one covers dead connections after output started and can be set far lower. 0 = disabled (legacy behaviour).',

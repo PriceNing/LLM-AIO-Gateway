@@ -214,6 +214,11 @@ curl http://localhost:8000/v1/responses \
 | `same_target_retry_limit` | 1 | 同一目标首字节瞬态失败时的原地重试次数（0–3）。 |
 | `stream_idle_timeout_seconds` | 0 | 流式块间空闲超时：只在已向客户端产出首个可见输出之后计时，上游连续静默超过该值即判定连接已死并按上游超时报错（504）。与 provider 的请求超时分工——后者管首字之前（冷 prefill 静默，需要调高），本项管产出开始之后的死连接，因此可设得远小于它。0 = 关闭。 |
 | `tool_only_limit` | 0 | 连续纯工具调用断路器阈值（0 = 关闭；设为正整数时，连续达到该轮数会在下一轮剥离 `tools`）。 |
+| `loop_guard_enabled` | true | 开启跨轮死循环熔断器：仅扫描最后一条真实 `user` 消息之后的历史，绝不剥离 `tools`（保护前缀 KV 缓存），先在请求末尾追加软纠偏、再触发网关合成硬熔断。 |
+| `loop_guard_repeat_soft` / `loop_guard_repeat_hard` | 4 / 6 | 规则 1（连环相同 `(tool, args, result_hash)` 调用）软纠偏 / 硬熔断阈值（0 = 关闭）。 |
+| `loop_guard_window_size` / `loop_guard_window_soft` / `loop_guard_window_hard` | 8 / 4 / 6 | 规则 2（滑动窗口交替震荡 `A->B->A->B`）窗口大小 `W` 与软纠偏 / 硬熔断重复次数（0 = 关闭）。 |
+| `loop_guard_reasoning_window` / `loop_guard_reasoning_soft` / `loop_guard_reasoning_hard` | 5 / 3 / 5 | 规则 3（非空 `reasoning_content` 逐字复读）窗口大小与软纠偏 / 硬熔断重复次数（0 = 关闭）。 |
+| `loop_guard_strip_duplicate_reasoning` | true | 软纠偏时移除命中重复历史轮次上的无签名重复 `reasoning_content` 以打断复读锁死。 |
 | `min_image_max_tokens` | 2000 | 含图片请求的最小 max tokens。 |
 | `session_ttl_hours` | 12 | 管理员会话有效期。 |
 | `login_attempt_limit` | 10 | 管理员登录身份校验失败上限。 |
@@ -341,7 +346,7 @@ OpenAI 兼容提供商默认走 Chat Completions；仅在原生 Responses 能力
 pytest tests/ -q
 ```
 
-当前预期结果：`1297 passed`。
+当前预期结果：`1318 passed`。
 
 客户端错误映射收口基线（差分语料一致性 / 关键路径断言 / 写死状态码白名单 / 文档计数一致）已固化为：
 

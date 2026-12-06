@@ -198,4 +198,7 @@ def routing_details_from_policy(policy) -> dict[str, Any]:
     if budget:
         # 网关在客户端未指定上限时注入了默认预算（见 core.policy.apply_output_budget_policy）。
         details["output_budget"] = budget
+    loop_guard = getattr(policy, "loop_guard", None)
+    if loop_guard is not None and getattr(loop_guard, "action", "none") != "none":
+        details.update(loop_guard.to_details())
     return details

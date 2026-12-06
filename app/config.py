@@ -32,6 +32,18 @@ def default_config() -> dict:
             # 连续纯工具调用断路器阈值（0 = 关闭）。默认关闭，避免长链路 Agent 在
             # 连续多轮工具调用时被剥离 tools，引发缓存失效或未解析工具文本。
             "tool_only_limit": 0,
+            # 跨轮死循环熔断器（规则1连环重复 / 规则2交替震荡 / 规则3思考复读；
+            # 绝不剥离 tools，先软纠偏、再硬熔断；软/硬阈值 0 = 关闭对应规则/动作）。
+            "loop_guard_enabled": True,
+            "loop_guard_repeat_soft": 4,
+            "loop_guard_repeat_hard": 6,
+            "loop_guard_window_size": 8,
+            "loop_guard_window_soft": 4,
+            "loop_guard_window_hard": 6,
+            "loop_guard_reasoning_window": 5,
+            "loop_guard_reasoning_soft": 3,
+            "loop_guard_reasoning_hard": 5,
+            "loop_guard_strip_duplicate_reasoning": True,
             "min_image_max_tokens": 2000,
             "litellm_request_timeout": 120,
             "same_target_retry_limit": 1,

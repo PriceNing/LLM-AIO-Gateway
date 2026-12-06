@@ -1,0 +1,698 @@
+"""Stateless cross-turn loop guard for agentic multi-turn tool sessions.
+
+Replaces the coarse ``tool_only_limit`` (which stripped ``tools`` and broke
+both prompt prefix KV caches and template-native tool parsing) with three
+complementary detectors scoped strictly to assistant/tool turns *after* the
+last genuine user message:
+
+1. ``consecutive_tool_repeat``: N consecutive turns emit the same canonical
+   ``(tool_name, arguments)`` call(s) and receive unchanged ``tool_result``
+   content hashes.
+2. ``oscillating_tool_loop``: Within the last W tool turns, the latest
+   ``(tool_name, arguments, result_hash)`` signature recurs >= M times
+   (catching A -> B -> A -> B alternation).
+3. ``repeated_reasoning``: Within recent assistant turns, normalized
+   non-empty reasoning content repeats verbatim >= N times (catching
+   copy-locked induction heads even when arguments vary slightly).
+
+Dispositions are two-stage and never strip ``tools``:
+- ``soft``: append a concise tail correction nudge (and optionally clear
+  unsigned duplicate ``reasoning`` parts from the matched turns).
+- ``hard``: short-circuit without calling upstream and synthesize a graceful
+  ``finish_reason="stop"`` assistant response returning control to the user.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from app.config import get_default
+from app.core.output import InternalOutputMessage
+from app.core.types import InternalMessage, InternalPart, InternalRequest, text_part
+
+
+RULE_CONSECUTIVE_TOOL_REPEAT = "consecutive_tool_repeat"
+RULE_OSCILLATING_TOOL_LOOP = "oscillating_tool_loop"
+RULE_REPEATED_REASONING = "repeated_reasoning"
+
+MIN_REASONING_CHARS = 32
+
+_RULE_PRIORITY = {
+    RULE_CONSECUTIVE_TOOL_REPEAT: 3,
+    RULE_OSCILLATING_TOOL_LOOP: 2,
+    RULE_REPEATED_REASONING: 1,
+}
+
+_RULE_LABELS_ZH = {
+    RULE_CONSECUTIVE_TOOL_REPEAT: "连续重复工具调用且结果未变化",
+    RULE_OSCILLATING_TOOL_LOOP: "滑动窗口交替重复工具调用",
+    RULE_REPEATED_REASONING: "思考过程（reasoning）逐字复读",
+}
+
+_RULE_LABELS_EN = {
+    RULE_CONSECUTIVE_TOOL_REPEAT: "consecutive identical tool call with unchanged result",
+    RULE_OSCILLATING_TOOL_LOOP: "oscillating tool call loop within sliding window",
+    RULE_REPEATED_REASONING: "verbatim repeated reasoning across turns",
+}
+
+
+@dataclass(slots=True)
+class LoopGuardConfig:
+    enabled: bool = True
+    repeat_soft: int = 4
+    repeat_hard: int = 6
+    window_size: int = 8
+    window_soft: int = 4
+    window_hard: int = 6
+    reasoning_window: int = 5
+    reasoning_soft: int = 3
+    reasoning_hard: int = 5
+    strip_duplicate_reasoning: bool = True
+
+
+@dataclass(slots=True)
+class LoopGuardDecision:
+    action: Literal["none", "soft", "hard"] = "none"
+    rule: str = ""
+    count: int = 0
+    threshold: int = 0
+    window: int = 0
+    tool_name: str = ""
+    arguments_preview: str = ""
+    reasoning_preview: str = ""
+    matched_message_indexes: list[int] = field(default_factory=list)
+    stripped_reasoning_count: int = 0
+
+    def to_details(self) -> dict[str, Any]:
+        if self.action == "none":
+            return {}
+        details: dict[str, Any] = {
+            "loop_guard_action": self.action,
+            "loop_guard_rule": self.rule,
+            "loop_guard_count": self.count,
+            "loop_guard_threshold": self.threshold,
+        }
+        if self.window > 0:
+            details["loop_guard_window"] = self.window
+        if self.tool_name:
+            details["loop_guard_tool_name"] = self.tool_name
+        preview = self.arguments_preview or self.reasoning_preview
+        if preview:
+            details["loop_guard_preview"] = preview
+        if self.stripped_reasoning_count > 0:
+            details["loop_guard_stripped_reasoning"] = self.stripped_reasoning_count
+        return details
+
+
+@dataclass(slots=True)
+class _AssistantTurn:
+    msg_index: int
+    tool_name: str = ""
+    arguments_preview: str = ""
+    tool_sig: tuple[tuple[str, str, str], ...] | None = None
+    reasoning_hash: str = ""
+    reasoning_preview: str = ""
+
+
+def _read_bool(key: str, fallback: bool) -> bool:
+    raw = get_default(key, fallback)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off"):
+            return False
+    return fallback
+
+
+def _read_int(key: str, fallback: int, *, minimum: int = 0, maximum: int = 100) -> int:
+    raw = get_default(key, fallback)
+    if isinstance(raw, bool):
+        return fallback
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return max(minimum, min(maximum, value))
+
+
+def load_loop_guard_config() -> LoopGuardConfig:
+    return LoopGuardConfig(
+        enabled=_read_bool("loop_guard_enabled", True),
+        repeat_soft=_read_int("loop_guard_repeat_soft", 4, minimum=0, maximum=50),
+        repeat_hard=_read_int("loop_guard_repeat_hard", 6, minimum=0, maximum=100),
+        window_size=_read_int("loop_guard_window_size", 8, minimum=2, maximum=50),
+        window_soft=_read_int("loop_guard_window_soft", 4, minimum=0, maximum=50),
+        window_hard=_read_int("loop_guard_window_hard", 6, minimum=0, maximum=100),
+        reasoning_window=_read_int("loop_guard_reasoning_window", 5, minimum=2, maximum=20),
+        reasoning_soft=_read_int("loop_guard_reasoning_soft", 3, minimum=0, maximum=20),
+        reasoning_hard=_read_int("loop_guard_reasoning_hard", 5, minimum=0, maximum=50),
+        strip_duplicate_reasoning=_read_bool("loop_guard_strip_duplicate_reasoning", True),
+    )
+
+
+def _collapse_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _is_genuine_user_message(msg: InternalMessage) -> bool:
+    if msg.role != "user":
+        return False
+    if msg.extensions.get("loop_guard_nudge"):
+        return False
+    return not any(part.kind == "tool_result" for part in (msg.parts or []))
+
+
+def _is_tool_result_carrier(msg: InternalMessage) -> bool:
+    if msg.role == "tool":
+        return True
+    return msg.role == "user" and any(part.kind == "tool_result" for part in (msg.parts or []))
+
+
+def _canonical_arguments(part: InternalPart) -> tuple[str, str]:
+    if part.arguments is not None:
+        canonical = json.dumps(
+            part.arguments,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+        return canonical, canonical[:160]
+    raw = part.raw_arguments
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped:
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                collapsed = _collapse_ws(stripped)
+                return collapsed, collapsed[:160]
+            canonical = json.dumps(
+                parsed,
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
+            return canonical, canonical[:160]
+        return "{}", "{}"
+    canonical = json.dumps(
+        raw if raw is not None else {},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return canonical, canonical[:160]
+
+
+def _tool_result_is_error(part: InternalPart) -> bool:
+    if part.extensions.get("is_error"):
+        return True
+    return bool(isinstance(part.raw, dict) and part.raw.get("is_error"))
+
+
+def _hash_tool_result(part: InternalPart) -> str:
+    # Keep digits, timestamps, counters, and error flags verbatim (only normalize
+    # CRLF/outer whitespace) so legitimate polling commands whose output changes
+    # hash differently every turn.
+    chunks = [f"err:{int(_tool_result_is_error(part))}"]
+    for sub in part.parts or []:
+        if sub.kind == "text":
+            norm_text = (sub.text or "").replace("\r\n", "\n").strip()
+            chunks.append(f"t:{norm_text}")
+        elif sub.kind == "image":
+            src = sub.source or {}
+            kind = src.get("kind") or ""
+            media = src.get("media_type") or ""
+            if src.get("url"):
+                img_ref = f"url:{src['url']}"
+            elif src.get("data"):
+                data_hash = hashlib.sha256(str(src["data"]).encode("utf-8", errors="replace")).hexdigest()
+                img_ref = f"b64:{data_hash}"
+            elif src.get("file_id"):
+                img_ref = f"fid:{src['file_id']}"
+            else:
+                img_ref = json.dumps(src, sort_keys=True, ensure_ascii=False, default=str)
+            chunks.append(f"i:{kind}:{media}:{img_ref}")
+        else:
+            chunks.append(f"u:{sub.kind}:{json.dumps(sub.raw, sort_keys=True, ensure_ascii=False, default=str)}")
+    if not part.parts and part.text:
+        chunks.append(f"t:{part.text.replace(chr(13) + chr(10), chr(10)).strip()}")
+    return hashlib.sha256("\0".join(chunks).encode("utf-8", errors="replace")).hexdigest()
+
+
+def _extract_turn_reasoning(
+    msg: InternalMessage,
+    tool_calls: list[InternalPart],
+    tool_reasoning_map: dict[str, Any] | None,
+) -> tuple[str, str]:
+    parts_text: list[str] = []
+    for part in msg.parts or []:
+        if part.kind != "reasoning":
+            continue
+        if part.extensions.get("redacted") or (
+            isinstance(part.raw, dict) and part.raw.get("type") == "redacted_thinking"
+        ):
+            continue
+        # Never treat gateway conversation-level fallback injection as the model's
+        # actual turn reasoning, or multi-turn fallback replay would trip Rule 3.
+        if part.extensions.get("injected_source") in ("conv_fallback", "empty_fallback"):
+            continue
+        if part.text:
+            parts_text.append(part.text)
+
+    combined = "\n".join(parts_text)
+    if not combined.strip() and tool_reasoning_map and tool_calls:
+        for call in tool_calls:
+            if call.tool_call_id and call.tool_call_id in tool_reasoning_map:
+                candidate = tool_reasoning_map.get(call.tool_call_id)
+                if isinstance(candidate, str) and candidate.strip():
+                    combined = candidate
+                    break
+
+    norm = _collapse_ws(combined)
+    if not norm or len(norm) < MIN_REASONING_CHARS:
+        return "", ""
+    digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
+    return digest, norm[:120]
+
+
+def _window_bounds(cfg: LoopGuardConfig) -> tuple[int, int, int, int]:
+    w_soft = max(2, cfg.window_size)
+    # Allow a 2-cycle (A -> B -> A -> B -> ...) to accumulate enough hits to
+    # trigger hard circuit-breaking even when window_hard > w_soft / 2.
+    w_hard = (
+        max(w_soft, w_soft + 2 * max(0, cfg.window_hard - cfg.window_soft))
+        if cfg.window_soft > 0
+        else max(w_soft, cfg.window_hard * 2)
+    )
+    rw_soft = max(2, cfg.reasoning_window)
+    rw_hard = (
+        max(rw_soft, rw_soft + 2 * max(0, cfg.reasoning_hard - cfg.reasoning_soft))
+        if cfg.reasoning_soft > 0
+        else max(rw_soft, cfg.reasoning_hard * 2)
+    )
+    return w_soft, w_hard, rw_soft, rw_hard
+
+
+def _extract_turns(
+    messages: list[InternalMessage],
+    tool_reasoning_map: dict[str, Any] | None = None,
+    *,
+    config: LoopGuardConfig | None = None,
+) -> list[_AssistantTurn]:
+    if not messages:
+        return []
+
+    cfg = config or load_loop_guard_config()
+    _w_soft, w_hard, _rw_soft, rw_hard = _window_bounds(cfg)
+    repeat_need = max(cfg.repeat_soft, cfg.repeat_hard)
+    tool_need = max(repeat_need, w_hard if (cfg.window_soft > 0 or cfg.window_hard > 0) else 0)
+    assistant_need = max(repeat_need, rw_hard if (cfg.reasoning_soft > 0 or cfg.reasoning_hard > 0) else 0)
+    if tool_need <= 0 and assistant_need <= 0:
+        return []
+
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if _is_genuine_user_message(messages[idx]):
+            last_user_idx = idx
+            break
+
+    start_idx = last_user_idx + 1
+    if start_idx >= len(messages):
+        return []
+
+    # Collect only the bounded tail needed by the configured windows before
+    # hashing large tool_result payloads on long agent sessions.
+    assistant_seen = 0
+    tool_seen = 0
+    earliest_assistant = -1
+    for idx in range(len(messages) - 1, start_idx - 1, -1):
+        msg = messages[idx]
+        if msg.role != "assistant":
+            continue
+        earliest_assistant = idx
+        assistant_seen += 1
+        if any(part.kind == "tool_call" for part in (msg.parts or [])):
+            tool_seen += 1
+        if assistant_seen >= assistant_need and tool_seen >= tool_need:
+            break
+
+    if earliest_assistant < 0:
+        return []
+
+    turns: list[_AssistantTurn] = []
+    pos = earliest_assistant
+    total = len(messages)
+    while pos < total:
+        msg = messages[pos]
+        if msg.role != "assistant":
+            pos += 1
+            continue
+
+        tool_calls = [part for part in (msg.parts or []) if part.kind == "tool_call"]
+        result_parts: list[InternalPart] = []
+        next_pos = pos + 1
+        while next_pos < total and _is_tool_result_carrier(messages[next_pos]):
+            for part in messages[next_pos].parts or []:
+                if part.kind == "tool_result":
+                    result_parts.append(part)
+            next_pos += 1
+
+        results_by_id: dict[str, str] = {}
+        fallback_anon_hash: str | None = None
+        for rpart in result_parts:
+            rhash = _hash_tool_result(rpart)
+            if rpart.tool_call_id:
+                results_by_id[rpart.tool_call_id] = rhash
+            elif len(tool_calls) == 1 and len(result_parts) == 1:
+                fallback_anon_hash = rhash
+
+        tool_sig: tuple[tuple[str, str, str], ...] | None = None
+        primary_name = ""
+        args_preview = ""
+        if tool_calls:
+            triples: list[tuple[str, str, str]] = []
+            all_matched = True
+            for call in tool_calls:
+                cname = (call.name or "").strip()
+                cargs, cpreview = _canonical_arguments(call)
+                if not primary_name and cname:
+                    primary_name = cname
+                    args_preview = cpreview
+                cid = call.tool_call_id
+                if cid and cid in results_by_id:
+                    rhash = results_by_id[cid]
+                elif not cid and fallback_anon_hash is not None:
+                    rhash = fallback_anon_hash
+                else:
+                    all_matched = False
+                    break
+                if not cname:
+                    all_matched = False
+                    break
+                triples.append((cname, cargs, rhash))
+            if all_matched and triples:
+                tool_sig = tuple(sorted(triples))
+
+        reasoning_hash, reasoning_preview = _extract_turn_reasoning(msg, tool_calls, tool_reasoning_map)
+        turns.append(
+            _AssistantTurn(
+                msg_index=pos,
+                tool_name=primary_name,
+                arguments_preview=args_preview,
+                tool_sig=tool_sig,
+                reasoning_hash=reasoning_hash,
+                reasoning_preview=reasoning_preview,
+            )
+        )
+        pos = next_pos
+
+    return turns
+
+
+def _pick_higher_decision(candidates: list[LoopGuardDecision]) -> LoopGuardDecision:
+    if not candidates:
+        return LoopGuardDecision()
+    severity = {"none": 0, "soft": 1, "hard": 2}
+    return max(
+        candidates,
+        key=lambda item: (severity.get(item.action, 0), _RULE_PRIORITY.get(item.rule, 0), item.count),
+    )
+
+
+def evaluate_loop_guard(
+    messages: list[InternalMessage],
+    *,
+    config: LoopGuardConfig | None = None,
+    tool_reasoning_map: dict[str, Any] | None = None,
+) -> LoopGuardDecision:
+    """Inspect post-user assistant/tool turns and return any soft/hard decision."""
+    cfg = config or load_loop_guard_config()
+    if not cfg.enabled or not messages:
+        return LoopGuardDecision()
+
+    turns = _extract_turns(messages, tool_reasoning_map=tool_reasoning_map, config=cfg)
+    if not turns:
+        return LoopGuardDecision()
+
+    w_soft, w_hard, rw_soft, rw_hard = _window_bounds(cfg)
+    candidates: list[LoopGuardDecision] = []
+    latest = turns[-1]
+
+    # Rule 1: consecutive identical (tool, canonical_args, result_hash)
+    if latest.tool_sig is not None and (cfg.repeat_soft > 0 or cfg.repeat_hard > 0):
+        matched_indexes: list[int] = []
+        for turn in reversed(turns):
+            if turn.tool_sig == latest.tool_sig:
+                matched_indexes.append(turn.msg_index)
+            else:
+                break
+        streak = len(matched_indexes)
+        matched_indexes.reverse()
+        if cfg.repeat_hard > 0 and streak >= cfg.repeat_hard:
+            candidates.append(
+                LoopGuardDecision(
+                    action="hard",
+                    rule=RULE_CONSECUTIVE_TOOL_REPEAT,
+                    count=streak,
+                    threshold=cfg.repeat_hard,
+                    tool_name=latest.tool_name,
+                    arguments_preview=latest.arguments_preview,
+                    matched_message_indexes=matched_indexes,
+                )
+            )
+        elif cfg.repeat_soft > 0 and streak >= cfg.repeat_soft:
+            candidates.append(
+                LoopGuardDecision(
+                    action="soft",
+                    rule=RULE_CONSECUTIVE_TOOL_REPEAT,
+                    count=streak,
+                    threshold=cfg.repeat_soft,
+                    tool_name=latest.tool_name,
+                    arguments_preview=latest.arguments_preview,
+                    matched_message_indexes=matched_indexes,
+                )
+            )
+
+    # Rule 2: oscillating loop within sliding window of tool turns
+    if latest.tool_sig is not None and (cfg.window_soft > 0 or cfg.window_hard > 0):
+        tool_turns = [t for t in turns if t.tool_sig is not None]
+        soft_slice = tool_turns[-w_soft:]
+        soft_matches = [t.msg_index for t in soft_slice if t.tool_sig == latest.tool_sig]
+
+        hard_slice = tool_turns[-w_hard:]
+        hard_matches = [t.msg_index for t in hard_slice if t.tool_sig == latest.tool_sig]
+
+        if (
+            cfg.window_hard > 0
+            and len(hard_matches) >= cfg.window_hard
+            and (cfg.window_soft == 0 or len(soft_matches) >= min(cfg.window_soft, cfg.window_hard))
+        ):
+            candidates.append(
+                LoopGuardDecision(
+                    action="hard",
+                    rule=RULE_OSCILLATING_TOOL_LOOP,
+                    count=len(hard_matches),
+                    threshold=cfg.window_hard,
+                    window=w_hard,
+                    tool_name=latest.tool_name,
+                    arguments_preview=latest.arguments_preview,
+                    matched_message_indexes=hard_matches,
+                )
+            )
+        elif cfg.window_soft > 0 and len(soft_matches) >= cfg.window_soft:
+            candidates.append(
+                LoopGuardDecision(
+                    action="soft",
+                    rule=RULE_OSCILLATING_TOOL_LOOP,
+                    count=len(soft_matches),
+                    threshold=cfg.window_soft,
+                    window=w_soft,
+                    tool_name=latest.tool_name,
+                    arguments_preview=latest.arguments_preview,
+                    matched_message_indexes=soft_matches,
+                )
+            )
+
+    # Rule 3: verbatim repeated non-empty reasoning within sliding assistant window
+    if latest.reasoning_hash and (cfg.reasoning_soft > 0 or cfg.reasoning_hard > 0):
+        r_soft_slice = turns[-rw_soft:]
+        r_soft_matches = [t.msg_index for t in r_soft_slice if t.reasoning_hash == latest.reasoning_hash]
+
+        r_hard_slice = turns[-rw_hard:]
+        r_hard_matches = [t.msg_index for t in r_hard_slice if t.reasoning_hash == latest.reasoning_hash]
+
+        if (
+            cfg.reasoning_hard > 0
+            and len(r_hard_matches) >= cfg.reasoning_hard
+            and (cfg.reasoning_soft == 0 or len(r_soft_matches) >= min(cfg.reasoning_soft, cfg.reasoning_hard))
+        ):
+            candidates.append(
+                LoopGuardDecision(
+                    action="hard",
+                    rule=RULE_REPEATED_REASONING,
+                    count=len(r_hard_matches),
+                    threshold=cfg.reasoning_hard,
+                    window=rw_hard,
+                    reasoning_preview=latest.reasoning_preview,
+                    matched_message_indexes=r_hard_matches,
+                )
+            )
+        elif cfg.reasoning_soft > 0 and len(r_soft_matches) >= cfg.reasoning_soft:
+            candidates.append(
+                LoopGuardDecision(
+                    action="soft",
+                    rule=RULE_REPEATED_REASONING,
+                    count=len(r_soft_matches),
+                    threshold=cfg.reasoning_soft,
+                    window=rw_soft,
+                    reasoning_preview=latest.reasoning_preview,
+                    matched_message_indexes=r_soft_matches,
+                )
+            )
+
+    return _pick_higher_decision(candidates)
+
+
+def build_soft_correction_prompt(decision: LoopGuardDecision) -> str:
+    if decision.rule == RULE_REPEATED_REASONING:
+        detail_zh = f"最近连续/滑窗内已 {decision.count} 次产出完全相同的思考过程。"
+        detail_en = f"Identical reasoning repeated {decision.count} times in recent turns."
+    elif decision.rule == RULE_OSCILLATING_TOOL_LOOP:
+        tool_hint = f" `{decision.tool_name}`" if decision.tool_name else ""
+        detail_zh = f"最近 {decision.window} 轮内工具{tool_hint} 携带相同参数且返回未变化，已重复 {decision.count} 次。"
+        detail_en = f"Tool{tool_hint} with identical arguments and unchanged output recurred {decision.count} times within the last {decision.window} turns."
+    else:
+        tool_hint = f" `{decision.tool_name}`" if decision.tool_name else ""
+        detail_zh = f"工具{tool_hint} 已连续 {decision.count} 次以相同参数调用且返回结果完全一致。"
+        detail_en = f"Tool{tool_hint} returned the exact same output {decision.count} times in a row with identical arguments."
+
+    return (
+        f"[Gateway Loop Guard / 死循环纠偏提示] {detail_zh} ({detail_en})\n"
+        "请立即停止重复相同操作或复读相同思考：改用不同的验证/推进步骤；若所需信息已在上下文中或任务确实受阻，请直接总结现状并向用户汇报，不要再次重复刚才的调用。"
+        " (Do not repeat the same call or copy prior reasoning. Take a distinct next step or report the current state/blocker directly to the user.)"
+    )
+
+
+def apply_loop_guard_soft_correction(
+    request: InternalRequest,
+    decision: LoopGuardDecision,
+    *,
+    config: LoopGuardConfig | None = None,
+) -> int:
+    """Append a tail nudge without stripping tools; optionally strip unsigned duplicate reasoning."""
+    cfg = config or load_loop_guard_config()
+    stripped = 0
+    if cfg.strip_duplicate_reasoning and decision.matched_message_indexes:
+        for idx in decision.matched_message_indexes:
+            if not (0 <= idx < len(request.messages)):
+                continue
+            msg = request.messages[idx]
+            if msg.role != "assistant" or not msg.parts:
+                continue
+            kept: list[InternalPart] = []
+            removed_here = 0
+            for part in msg.parts:
+                if (
+                    part.kind == "reasoning"
+                    and not part.extensions.get("signature")
+                    and not part.extensions.get("redacted")
+                    and not (isinstance(part.raw, dict) and part.raw.get("type") == "redacted_thinking")
+                ):
+                    removed_here += 1
+                    continue
+                kept.append(part)
+            # Only strip when at least one non-reasoning part remains, keeping
+            # Anthropic/OpenAI assistant turns structurally valid.
+            if removed_here and kept:
+                msg.parts = kept
+                stripped += 1
+
+    decision.stripped_reasoning_count = stripped
+    nudge = build_soft_correction_prompt(decision)
+    request.messages.append(
+        InternalMessage(
+            role="user",
+            parts=[text_part(nudge)],
+            extensions={"loop_guard_nudge": True},
+        )
+    )
+    return stripped
+
+
+def apply_native_responses_soft_correction(request: InternalRequest, decision: LoopGuardDecision) -> bool:
+    """Append a trailing user nudge to native Responses body without mutating ``raw_body``."""
+    native_meta = request.metadata.get("responses_native")
+    base_body = (
+        native_meta.get("request_body")
+        if isinstance(native_meta, dict) and isinstance(native_meta.get("request_body"), dict)
+        else request.raw_body
+    )
+    if not isinstance(base_body, dict):
+        return False
+    input_items = base_body.get("input")
+    if not isinstance(input_items, list):
+        return False
+    nudge = build_soft_correction_prompt(decision)
+    copied_body = dict(base_body)
+    copied_body["input"] = [
+        *input_items,
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": nudge}],
+        },
+    ]
+    if isinstance(native_meta, dict):
+        native_meta["request_body"] = copied_body
+    else:
+        request.metadata["responses_native"] = {"request_body": copied_body}
+    return True
+
+
+def build_loop_guard_hard_break_output(decision: LoopGuardDecision) -> InternalOutputMessage:
+    """Synthesize a graceful assistant stop message when hard circuit-break trips."""
+    label_zh = _RULE_LABELS_ZH.get(decision.rule, decision.rule)
+    label_en = _RULE_LABELS_EN.get(decision.rule, decision.rule)
+    window_note = f"（滑窗 {decision.window} 轮）" if decision.window > 0 else ""
+
+    lines = [
+        f"[Gateway Loop Guard] 已触发跨轮死循环硬熔断（规则 `{decision.rule}`：{label_zh} / {label_en}）。",
+        f"- 检测计数：重复 {decision.count} 次（阈值 {decision.threshold}）{window_note}。",
+    ]
+    if decision.tool_name:
+        lines.append(f"- 重复工具：`{decision.tool_name}`")
+    if decision.arguments_preview:
+        lines.append(f"- 重复参数预览：`{decision.arguments_preview}`")
+    elif decision.reasoning_preview:
+        lines.append(f"- 重复思考摘要：`{decision.reasoning_preview}`")
+    lines.append("网关已停止继续请求上游模型，并将控制权交还给你；请检查当前上下文、调整提示或手动介入后继续。")
+
+    details = {
+        **decision.to_details(),
+        "upstream_endpoint": "gateway_loop_guard",
+    }
+    return InternalOutputMessage(
+        role="assistant",
+        text="\n".join(lines),
+        reasoning="",
+        tool_calls=[],
+        finish_reason="stop",
+        usage={
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+        },
+        request_details=details,
+    )

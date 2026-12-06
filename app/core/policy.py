@@ -4,6 +4,13 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from app.config import get_default
+from app.core.loop_guard import (
+    LoopGuardDecision,
+    apply_loop_guard_soft_correction,
+    apply_native_responses_soft_correction,
+    evaluate_loop_guard,
+    load_loop_guard_config,
+)
 from app.database import get_fallback_policies, get_routing_rules, parse_model_id
 from app.core.types import InternalMessage, InternalPart, InternalRequest, reasoning_part
 from app.core.text import mask_key, strip_billing_header
@@ -273,16 +280,20 @@ def inject_reasoning_content(
     for idx in reversed(candidate_indexes):
         msg = messages[idx]
         rc = None
+        source = ""
         for tid in _ir_tool_call_ids(msg):
             if tid in tool_map:
                 rc = tool_map[tid]
+                source = "tool_map"
                 break
         if rc is None and cached_rc is not None:
             rc = cached_rc
+            source = "conv_fallback"
         elif rc is None and allow_empty:
             rc = ""
+            source = "empty_fallback"
         if rc is not None:
-            msg.parts.insert(0, reasoning_part(rc))
+            msg.parts.insert(0, reasoning_part(rc, extensions={"injected_source": source}))
             injected += 1
     if injected or candidate_indexes or cached_rc is not None or tool_map:
         _app_log.debug(
@@ -355,6 +366,7 @@ class RequestPolicyResult:
     reasoning_injected: int = 0
     tool_only_limited: bool = False
     output_budget: str = ""
+    loop_guard: LoopGuardDecision = field(default_factory=LoopGuardDecision)
 
 
 def wildcard_match(pattern: str, value: str) -> bool:
@@ -596,6 +608,7 @@ async def prepare_request_policy(
     normalize: bool = True,
     preprocess: bool = True,
     apply_ir_transforms: bool = True,
+    apply_loop_guard: bool = True,
     log_label: str = "request",
     conv_key_override: str | None = None,
     capabilities_lookup: Callable[[str, str], dict] | None = None,
@@ -678,9 +691,11 @@ async def prepare_request_policy(
             )
 
     injected = 0
-    if apply_ir_transforms and reasoning_context is not None:
+    tool_map: dict = {}
+    if reasoning_context is not None:
         cached_rc, tool_map = reasoning_context(conv_key, request.messages)
-        injected = inject_reasoning_content(request.messages, cached_rc, tool_map)
+        if apply_ir_transforms:
+            injected = inject_reasoning_content(request.messages, cached_rc, tool_map)
 
     if apply_ir_transforms:
         repaired_tool_history = sanitize_tool_history(request.messages)
@@ -691,6 +706,45 @@ async def prepare_request_policy(
                 repaired_tool_history,
             )
         fix_tool_args(request)
+
+    loop_guard = LoopGuardDecision()
+    if apply_loop_guard:
+        lg_config = load_loop_guard_config()
+        if apply_ir_transforms:
+            if not request.metadata.get("loop_guard_applied_ir"):
+                loop_guard = evaluate_loop_guard(
+                    request.messages,
+                    config=lg_config,
+                    tool_reasoning_map=tool_map,
+                )
+                if loop_guard.action == "soft":
+                    apply_loop_guard_soft_correction(request, loop_guard, config=lg_config)
+                    request.metadata["loop_guard_applied_ir"] = True
+        else:
+            loop_guard = evaluate_loop_guard(
+                request.messages,
+                config=lg_config,
+                tool_reasoning_map=tool_map,
+            )
+            if loop_guard.action == "soft":
+                apply_native_responses_soft_correction(request, loop_guard)
+
+        if loop_guard.action in ("soft", "hard") and not request.metadata.get("loop_guard_logged"):
+            request.metadata["loop_guard_logged"] = True
+            _app_log.warning(
+                "[%s LOOP_GUARD] action=%s rule=%s count=%d threshold=%d window=%d stripped_reasoning=%d tool=%s conv_key=%s model=%s provider=%s",
+                log_label,
+                loop_guard.action,
+                loop_guard.rule,
+                loop_guard.count,
+                loop_guard.threshold,
+                loop_guard.window,
+                loop_guard.stripped_reasoning_count,
+                loop_guard.tool_name or "-",
+                (conv_key or "")[:60],
+                request.target_model,
+                request.provider_id or "-",
+            )
 
     limited = False
     if apply_ir_transforms and tool_only_turns is not None and tool_only_limit is not None and tool_only_limit > 0:
@@ -721,4 +775,5 @@ async def prepare_request_policy(
         reasoning_injected=injected,
         tool_only_limited=limited,
         output_budget=output_budget,
+        loop_guard=loop_guard,
     )

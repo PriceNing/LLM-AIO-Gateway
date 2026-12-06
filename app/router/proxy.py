@@ -64,6 +64,7 @@ from app.core.model_capabilities import (
 )
 from app.services.model_registry import registry_lookup
 from app.core.tool_leak import repair_output as _repair_output_tool_leaks
+from app.core.loop_guard import build_loop_guard_hard_break_output
 from app.core.outcome import (
     apply_outcome_to_details,
     routing_details_from_policy,
@@ -198,6 +199,8 @@ def _chat_latest_user_text(internal) -> str:
     """Extract the latest user prompt from an internal chat request."""
     for message in reversed(internal.messages):
         if message.role != "user":
+            continue
+        if message.extensions.get("loop_guard_nudge"):
             continue
         parts = [part.text for part in message.parts if part.kind == "text" and part.text]
         text = "\n".join(parts).strip()
@@ -1347,6 +1350,111 @@ def _finalize_success_details(output=None, *, policy=None, extra: dict | None = 
     )
     details.update(_thinking_fields_from_payload(details))
     return apply_outcome_to_details(details, success=True, partial_output=False)
+
+
+async def _respond_loop_guard_hard_break(
+    *,
+    endpoint: str,
+    policy,
+    internal,
+    stream: bool,
+    username: str,
+    api_key_value: str,
+    requested_model: str,
+    model: str,
+    provider_id: str,
+    body: dict,
+    previous_response_id: str | None = None,
+    render_extra: dict | None = None,
+):
+    """Synthesize a graceful finish_reason=stop response when loop_guard hits hard break."""
+    conv_key = getattr(policy, "conv_key", "") or ""
+    if conv_key:
+        _tool_only_turns.reset(conv_key)
+    output = build_loop_guard_hard_break_output(policy.loop_guard)
+    extra = dict(_thinking_fields_from_payload(body))
+    if endpoint == "responses":
+        extra["responses_mode"] = "gateway_loop_guard"
+    if stream:
+        base_details = _finalize_success_details(output, policy=policy, extra=extra)
+        return StreamingResponse(
+            _stream_internal_output(
+                events=_nonstream_output_events(output),
+                endpoint=endpoint,
+                model=model,
+                username=username,
+                api_key_value=api_key_value,
+                provider_id=provider_id,
+                requested_model=requested_model,
+                log_request=_log_request,
+                record_request_log=_build_stream_recorder(endpoint, username, api_key_value, requested_model, body),
+                previous_response_id=previous_response_id,
+                conv_key=conv_key,
+                remember_response_chain_key=_remember_response_chain_key if endpoint == "responses" else None,
+                remember_reasoning_content=_remember_reasoning_content if endpoint != "completions" else None,
+                tool_only_turns=_tool_only_turns if endpoint != "completions" else None,
+                base_details=base_details,
+                render_extra=render_extra,
+                declared_tools=internal.tools,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    logged_model = _target_model_for_log(
+        RouteTarget(model=model, provider_id=provider_id),
+        provider_id,
+    )
+    if endpoint == "messages":
+        rendered = render_anthropic_message(output, model=model)
+    elif endpoint == "responses":
+        resp_id = f"resp_{uuid.uuid4().hex}"
+        if conv_key:
+            _remember_response_chain_key(resp_id, conv_key)
+        extra["response_id"] = resp_id
+        rendered = render_response(
+            output,
+            model=model,
+            previous_response_id=previous_response_id,
+            response_id=resp_id,
+            extra=render_extra,
+        )
+    elif endpoint == "completions":
+        rendered = render_completion(output, model=model)
+    else:
+        rendered = render_chat_completion(output, model=model)
+
+    success_details = _finalize_success_details(output, policy=policy, extra=extra)
+    status = success_details.get("status", "ok")
+    tokens = output.usage.get("total_tokens", 0)
+    await _log_request_async(
+        username,
+        api_key_value,
+        logged_model,
+        provider_id,
+        endpoint,
+        True,
+        tokens,
+        requested_model,
+        details=success_details,
+    )
+    await _record_request_log_async(
+        endpoint=endpoint,
+        username=username,
+        api_key_value=api_key_value,
+        requested_model=requested_model,
+        final_model=logged_model,
+        final_provider=provider_id,
+        request_body=body,
+        response_body=rendered,
+        success=True,
+        status=status,
+        tokens=tokens,
+        usage=output.usage,
+        details=success_details,
+    )
+    await _record_success_metrics_async(username, api_key_value, tokens, status)
+    return rendered
 
 
 async def _log_request_async(*args, **kwargs):
@@ -3050,6 +3158,20 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     conv_key = policy.conv_key
     provider_info = resolve_provider(model, provider_id)
     adapter_provider_id = provider_for_log(provider_info, provider_id)
+    if policy.loop_guard.action == "hard":
+        return await _respond_loop_guard_hard_break(
+            endpoint="chat_completions",
+            policy=policy,
+            internal=internal,
+            stream=bool(stream),
+            username=username,
+            api_key_value=api_key_value,
+            requested_model=requested_model,
+            model=model,
+            provider_id=adapter_provider_id or provider_id or "",
+            body=body,
+            render_extra={"include_usage": bool((body.get("stream_options") or {}).get("include_usage"))},
+        )
 
     # Image-generation bridge for chat clients. 现代 harness 约定：工具可用性
     # 只由模型能力 + 后端配置决定（should_inject_image_bridge），调用时机由模型
@@ -3685,6 +3807,19 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
     )
     provider_info = resolve_provider(model, provider_id)
     adapter_provider_id = provider_for_log(provider_info, provider_id)
+    if policy.loop_guard.action == "hard":
+        return await _respond_loop_guard_hard_break(
+            endpoint="messages",
+            policy=policy,
+            internal=internal,
+            stream=bool(stream),
+            username=username,
+            api_key_value=api_key_value,
+            requested_model=requested_model,
+            model=model,
+            provider_id=adapter_provider_id or provider_id or "",
+            body=body,
+        )
     previous_response_id = internal.previous_response_id
     max_tokens = internal.max_tokens
     temperature = internal.temperature
@@ -3871,7 +4006,7 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
         api_key_value=api_key_value,
         preprocess_request=_policy_preprocess_request,
         conversation_cache_key=_conversation_cache_key,
-        reasoning_context=None,
+        reasoning_context=_reasoning_context if isinstance(input_data, list) else None,
         normalize=False,
         preprocess=False,
         apply_ir_transforms=False,
@@ -3886,6 +4021,21 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
     )
     provider_info = resolve_provider(model, provider_id)
     adapter_provider_id = provider_for_log(provider_info, provider_id)
+    if policy.loop_guard.action == "hard":
+        return await _respond_loop_guard_hard_break(
+            endpoint="responses",
+            policy=policy,
+            internal=internal,
+            stream=bool(stream),
+            username=username,
+            api_key_value=api_key_value,
+            requested_model=requested_model,
+            model=model,
+            provider_id=adapter_provider_id or provider_id or "",
+            body=body,
+            previous_response_id=previous_response_id,
+            render_extra=internal.extra,
+        )
     # Responses wire-level request flags are computed once at ingress and
     # carried in IR metadata; endpoint code must not re-parse the raw body.
     meta = internal.metadata
@@ -4043,6 +4193,21 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
                 capabilities_lookup=_request_capabilities,
             )
             max_tokens = internal.max_tokens
+            if policy.loop_guard.action == "hard":
+                return await _respond_loop_guard_hard_break(
+                    endpoint="responses",
+                    policy=policy,
+                    internal=internal,
+                    stream=bool(stream),
+                    username=username,
+                    api_key_value=api_key_value,
+                    requested_model=requested_model,
+                    model=internal.target_model,
+                    provider_id=adapter_provider_id or internal.provider_id or "",
+                    body=body,
+                    previous_response_id=previous_response_id,
+                    render_extra=internal.extra,
+                )
             configure_internal_image_bridge(internal, body)
             output, provider_info, adapter_provider_id = await _call_nonstream_with_fallbacks(
                 policy, internal, temperature=temperature, max_tokens=max_tokens,
@@ -4347,6 +4512,21 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
         max_tokens = internal.max_tokens
         provider_info = resolve_provider(model, provider_id)
         adapter_provider_id = provider_for_log(provider_info, provider_id)
+        if policy.loop_guard.action == "hard":
+            return await _respond_loop_guard_hard_break(
+                endpoint="responses",
+                policy=policy,
+                internal=internal,
+                stream=bool(stream),
+                username=username,
+                api_key_value=api_key_value,
+                requested_model=requested_model,
+                model=model,
+                provider_id=adapter_provider_id or provider_id or "",
+                body=body,
+                previous_response_id=previous_response_id,
+                render_extra=internal.extra,
+            )
         if stream:
             events = _stream_events_with_fallbacks(
                 internal,
