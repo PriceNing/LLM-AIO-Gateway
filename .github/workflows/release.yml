@@ -79,7 +79,7 @@ jobs:
             os: windows-latest
             artifact: LLM-AIO-Gateway-windows-x86_64
           - target: macos-arm64
-            os: macos-14
+            os: macos-15
             artifact: LLM-AIO-Gateway-macos-arm64
           - target: linux
             os: ubuntu-22.04
