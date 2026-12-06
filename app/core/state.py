@@ -48,6 +48,8 @@ class TTLDict:
             return allowed
 
     def _increment_locked(self, key: str, delta: int) -> int:
+        if key in self._data and self._expired(key):
+            self._drop_locked(key)
         if key in self._data:
             val = self._data[key] + delta
         else:

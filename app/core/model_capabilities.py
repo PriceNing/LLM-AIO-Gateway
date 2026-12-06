@@ -13,7 +13,7 @@ from typing import Any
 
 import re
 
-from app.database import get_model_stored_capabilities, parse_model_id
+from app.database import find_provider_by_model, get_model_stored_capabilities, parse_model_id
 from app.services.model_registry import registry_lookup
 
 # 能力字段白名单：context_window/max_output_tokens 为正整数，
@@ -275,6 +275,9 @@ def resolve_request_capabilities(model: str, provider_id: str = "") -> dict:
     ref = parse_model_id(model)
     name = ref.model_name
     resolved_provider = provider_id or ref.provider_id
+    if not resolved_provider:
+        resolved = find_provider_by_model(name)
+        resolved_provider = (resolved or {}).get("id") or ""
     stored = get_model_stored_capabilities(resolved_provider, name) if resolved_provider else {}
     remote = registry_lookup(name, name)
     return resolve_model_capabilities(

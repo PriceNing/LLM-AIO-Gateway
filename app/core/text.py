@@ -229,6 +229,10 @@ def error_detail_for_log(e: BaseException, *, max_chars: int = 2000) -> str:
     head = parts[0]
     payload_budget = max(200, max_chars // 2)
     for exc in _exception_chain(e):
+        upstream_msg = getattr(exc, "upstream_message", None)
+        if isinstance(upstream_msg, str) and upstream_msg.strip() and upstream_msg.strip() not in head:
+            parts.append(upstream_msg.strip()[:payload_budget])
+            break
         payload = _upstream_payload_for_log(exc)
         if payload and payload not in head:
             parts.append(payload[:payload_budget])

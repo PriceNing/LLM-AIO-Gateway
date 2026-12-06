@@ -79,17 +79,19 @@ def _is_complete_bitmap(mime_subtype: str, data: str) -> bool:
     return _matches_signature(mime_subtype, raw)
 
 
-def _scan(content: str) -> tuple[list, list]:
+def _scan(content: str) -> tuple[list, list, list]:
     """Single pass over *content*.
 
-    Returns ``(verified, candidate_spans)`` where each verified entry is
-    ``(mime, uri, span)`` — the span is what lets deletion stay positional
-    instead of substring-based (see ``_strip_extracted``).
+    Returns ``(verified, strip_spans, candidate_spans)`` where each verified entry is
+    ``(mime, uri, span)`` — ``strip_spans`` includes duplicate occurrences of
+    already-verified URIs so they are also stripped from text without inflating
+    the emitted image list or unverified count.
     """
     verified: list = []
+    strip_spans: list = []
     candidate_spans: list = []
     if not isinstance(content, str):
-        return verified, candidate_spans
+        return verified, strip_spans, candidate_spans
     seen: set[str] = set()
     for match in _DATA_IMAGE_RE.finditer(content):
         mime_subtype, data = match.group(1), match.group(2)
@@ -99,11 +101,12 @@ def _scan(content: str) -> tuple[list, list]:
         if not _is_complete_bitmap(mime_subtype, data):
             continue
         uri = match.group(0)
+        strip_spans.append(match.span())
         if uri in seen:
             continue  # 同一份载荷只提升一次（与预处理层的同轮去重口径一致）
         seen.add(uri)
         verified.append((f"image/{mime_subtype}", uri, match.span()))
-    return verified, candidate_spans
+    return verified, strip_spans, candidate_spans
 
 
 def extract_image_data_uris(content) -> list:
@@ -127,8 +130,8 @@ def _strip_extracted(text: str, spans: list) -> str:
     return out.strip()
 
 
-def _parts_from_text(verified: list, text: str) -> list:
-    cleaned = _strip_extracted(text, [span for _mime, _uri, span in verified])
+def _parts_from_text(verified: list, strip_spans: list, text: str) -> list:
+    cleaned = _strip_extracted(text, strip_spans)
     parts = []
     if cleaned:
         parts.append({"type": "text", "text": cleaned})
@@ -154,22 +157,22 @@ def normalize_image_content(messages: list) -> list:
             continue
         content = msg.get("content")
         if isinstance(content, str):
-            verified, candidates = _scan(content)
-            unverified += len(candidates) - len({span for _m, _u, span in verified})
+            verified, strip_spans, candidates = _scan(content)
+            unverified += len(candidates) - len(set(strip_spans))
             if verified:
                 promoted += len(verified)
-                msg["content"] = _parts_from_text(verified, content)
+                msg["content"] = _parts_from_text(verified, strip_spans, content)
         elif isinstance(content, list):
             new_parts = []
             changed = False
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
                     text = part.get("text", "") or ""
-                    verified, candidates = _scan(text)
-                    unverified += len(candidates) - len({span for _m, _u, span in verified})
+                    verified, strip_spans, candidates = _scan(text)
+                    unverified += len(candidates) - len(set(strip_spans))
                     if verified:
                         promoted += len(verified)
-                        new_parts.extend(_parts_from_text(verified, text))
+                        new_parts.extend(_parts_from_text(verified, strip_spans, text))
                         changed = True
                         continue
                 new_parts.append(part)

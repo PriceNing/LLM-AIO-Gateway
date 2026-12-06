@@ -80,9 +80,9 @@ async def test_responses_stream_marks_length_as_incomplete():
         InternalOutputEvent(kind="text_delta", text="partial"),
         InternalOutputEvent(kind="message_done", finish_reason="length"),
     ])
-    completed = next(_payload(line)["response"] for line in frames if "response.completed" in line)
-    assert completed["status"] == "incomplete"
-    assert completed["incomplete_details"] == {"reason": "max_output_tokens"}
+    incomplete = next(_payload(line)["response"] for line in frames if "response.incomplete" in line)
+    assert incomplete["status"] == "incomplete"
+    assert incomplete["incomplete_details"] == {"reason": "max_output_tokens"}
 
 
 def test_anthropic_tool_input_is_object_for_non_object_json():

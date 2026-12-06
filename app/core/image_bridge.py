@@ -330,6 +330,7 @@ def should_inject_image_bridge(
     image_enabled: bool,
     system_turn: bool = False,
     has_codex_image_function_tool: bool = False,
+    tool_choice: Any = None,
 ) -> bool:
     """Decide whether the gateway image bridge is injected for this request.
 
@@ -340,7 +341,32 @@ def should_inject_image_bridge(
     detection on user text happens here.  Shared by the chat/responses
     endpoints so the future /messages extension reuses the exact same rule.
     """
-    return bool(image_enabled) and not system_turn and not has_codex_image_function_tool
+    if not image_enabled or system_turn or has_codex_image_function_tool:
+        return False
+    if tool_choice == "none":
+        return False
+    if isinstance(tool_choice, dict):
+        tc_type = tool_choice.get("type")
+        if tc_type == "none":
+            return False
+        if tc_type == "function":
+            fn = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else {}
+            name = fn.get("name") or tool_choice.get("name")
+            if name and name not in (IMAGE_BRIDGE_TOOL_NAME, "image_generation"):
+                return False
+        elif tc_type == "tool":
+            name = tool_choice.get("name")
+            if name and name not in (IMAGE_BRIDGE_TOOL_NAME, "image_generation"):
+                return False
+        elif tc_type == "allowed_tools":
+            allowed = tool_choice.get("tools") or []
+            allowed_names = {
+                str((t.get("name") if isinstance(t, dict) else t) or "")
+                for t in allowed
+            }
+            if allowed_names and IMAGE_BRIDGE_TOOL_NAME not in allowed_names and "image_generation" not in allowed_names:
+                return False
+    return True
 
 
 def has_image_bridge_history(messages: list) -> bool:
@@ -417,8 +443,10 @@ def configure_internal_image_bridge(internal: InternalRequest, body: dict[str, A
     ):
         prepend_system_text(internal.messages, IMAGE_BRIDGE_INSTRUCTIONS)
     internal.extra["tools"] = internal.chat_tools()
-    internal.tool_choice = None
-    internal.extra.pop("tool_choice", None)
+    if internal.tool_choice is not None:
+        internal.extra["tool_choice"] = internal.tool_choice
+    else:
+        internal.extra.pop("tool_choice", None)
 
 
 def image_call_arguments(arguments: Any) -> dict[str, Any]:

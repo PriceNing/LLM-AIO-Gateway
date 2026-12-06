@@ -147,12 +147,12 @@ def test_ir_projects_anthropic_tool_result_image_to_openai_tool_message_shape():
             ]},
         ]},
     ]))
-    assert len(msgs) == 1
+    assert len(msgs) == 2
     assert msgs[0]["role"] == "tool"
-    content = msgs[0]["content"]
-    assert isinstance(content, list)
-    assert content[0]["type"] == "text"
-    assert content[1]["type"] == "image_url"
+    assert msgs[0]["content"] == "Screenshot:"
+    assert msgs[1]["role"] == "user"
+    assert isinstance(msgs[1]["content"], list)
+    assert msgs[1]["content"][0]["type"] == "image_url"
 
 
 def test_ir_projects_anthropic_tool_result_role_to_openai_tool_role():
@@ -172,11 +172,12 @@ def test_ir_projects_anthropic_tool_result_role_with_image_to_openai_shape():
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _IMG1}},
         ]},
     ]}]))
+    assert len(msgs) == 2
     assert msgs[0]["role"] == "tool"
-    content = msgs[0]["content"]
-    assert isinstance(content, list)
-    assert content[0]["type"] == "text"
-    assert content[1]["type"] == "image_url"
+    assert msgs[0]["content"] == "File:"
+    assert msgs[1]["role"] == "user"
+    assert isinstance(msgs[1]["content"], list)
+    assert msgs[1]["content"][0]["type"] == "image_url"
 
 
 def test_ir_projects_anthropic_user_image_to_openai_image_shape():

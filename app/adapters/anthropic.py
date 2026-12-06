@@ -25,6 +25,24 @@ def _anthropic_message_url(api_base: str) -> str:
     return f"{base}/v1/messages"
 
 
+def _project_anthropic_tool(tool: dict, *, strip_custom_type: bool) -> dict | None:
+    tool_type = tool.get("type")
+    if tool_type and tool_type not in ("custom", "function"):
+        return dict(tool)
+    if strip_custom_type:
+        return {key: value for key, value in tool.items() if key != "type"}
+    if not tool.get("name"):
+        return None
+    projected = {
+        "name": tool["name"],
+        "description": tool.get("description", ""),
+        "input_schema": tool.get("input_schema", {"type": "object", "properties": {}}),
+    }
+    if isinstance(tool.get("cache_control"), dict):
+        projected["cache_control"] = dict(tool["cache_control"])
+    return projected
+
+
 def _build_anthropic_request_body(
     provider_info: dict,
     messages: list,
@@ -53,43 +71,71 @@ def _build_anthropic_request_body(
 
     tools = body.get("tools")
     if tools:
-        if tool_format == "native_strip_type":
-            req_body["tools"] = [
-                {key: value for key, value in tool.items() if key != "type"}
-                for tool in tools
-                if isinstance(tool, dict)
-            ]
-        else:
-            req_body["tools"] = [
-                {
-                    "name": tool["name"],
-                    "description": tool.get("description", ""),
-                    "input_schema": tool.get("input_schema", {"type": "object", "properties": {}}),
-                }
-                for tool in tools
-                if isinstance(tool, dict) and tool.get("name")
-            ]
+        projected_tools = []
+        strip_custom_type = tool_format == "native_strip_type"
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            projected = _project_anthropic_tool(tool, strip_custom_type=strip_custom_type)
+            if projected is not None:
+                projected_tools.append(projected)
+        if projected_tools:
+            req_body["tools"] = projected_tools
 
     for key in ("stop_sequences", "top_p", "top_k"):
         if key in body and body[key] is not None:
             req_body[key] = body[key]
 
     tool_choice = body.get("tool_choice")
-    if isinstance(tool_choice, dict):
+    if isinstance(tool_choice, str):
+        if tool_choice == "auto":
+            req_body["tool_choice"] = {"type": "auto"}
+        elif tool_choice == "required":
+            req_body["tool_choice"] = {"type": "any"}
+        elif tool_choice == "none":
+            req_body["tool_choice"] = {"type": "none"}
+    elif isinstance(tool_choice, dict):
         choice_type = tool_choice.get("type")
-        if choice_type in ("auto", "any"):
-            req_body["tool_choice"] = {"type": choice_type}
+        projected_choice = None
+        if choice_type in ("auto", "any", "none"):
+            projected_choice = {"type": choice_type}
         elif choice_type == "tool" and tool_choice.get("name"):
-            req_body["tool_choice"] = {"type": "tool", "name": tool_choice["name"]}
+            projected_choice = {"type": "tool", "name": tool_choice["name"]}
+        elif choice_type == "function" and isinstance(tool_choice.get("function"), dict) and tool_choice["function"].get("name"):
+            projected_choice = {"type": "tool", "name": tool_choice["function"]["name"]}
+        if projected_choice is not None:
+            if isinstance(tool_choice.get("disable_parallel_tool_use"), bool):
+                projected_choice["disable_parallel_tool_use"] = tool_choice["disable_parallel_tool_use"]
+            req_body["tool_choice"] = projected_choice
+
+    tc_type = (req_body.get("tool_choice") or {}).get("type")
+    forces_tool = tc_type in ("any", "tool")
 
     provider_options = provider_info.get("provider_options", {}) or {}
     thinking = provider_options.get("thinking")
+    req_thinking = body.get("anthropic_thinking")
     if thinking == "disabled":
         req_body["thinking"] = {"type": "disabled"}
     elif thinking == "enabled":
-        thinking_config = _enabled_thinking_config(max_tokens, provider_options)
-        if thinking_config:
-            req_body["thinking"] = thinking_config
+        if not forces_tool:
+            thinking_config = _enabled_thinking_config(max_tokens, provider_options)
+            if thinking_config:
+                req_body["thinking"] = thinking_config
+                req_body.pop("temperature", None)
+    elif isinstance(req_thinking, dict):
+        req_thinking_type = req_thinking.get("type")
+        if req_thinking_type == "disabled":
+            req_body["thinking"] = {"type": "disabled"}
+        elif req_thinking_type == "enabled" and not forces_tool:
+            thinking_config = _enabled_thinking_config(
+                max_tokens,
+                {"thinking_budget_tokens": req_thinking.get("budget_tokens")},
+            )
+            if thinking_config:
+                req_body["thinking"] = thinking_config
+                req_body.pop("temperature", None)
+        elif req_thinking_type == "adaptive" and not forces_tool:
+            req_body["thinking"] = dict(req_thinking)
             req_body.pop("temperature", None)
     return req_body
 
@@ -122,18 +168,28 @@ def _http_exception_from_upstream(status_code: int, message: str) -> HTTPExcepti
     from app.core.text import client_status_for_upstream_error, friendly_error_msg
 
     carrier = HTTPException(status_code=status_code, detail=f"Upstream: {message}")
-    return HTTPException(
+    exc = HTTPException(
         status_code=client_status_for_upstream_error(carrier),
         detail=friendly_error_msg(carrier),  # 含内容安全/余额模式表，未命中时回统一文案
     )
+    exc.__cause__ = carrier
+    exc.upstream_status_code = status_code
+    exc.upstream_message = message
+    return exc
 
 
 def _anthropic_headers(provider_info: dict) -> dict:
-    return {
+    headers = {
         "x-api-key": provider_info.get("api_key") or "sk-no-auth",
         "anthropic-version": "2023-06-01",
         "Content-Type": "application/json",
     }
+    extra_headers = provider_info.get("upstream_headers")
+    if isinstance(extra_headers, dict):
+        for key, value in extra_headers.items():
+            if key and value is not None:
+                headers[str(key)] = str(value)
+    return headers
 
 
 def provider_request_timeout(provider_info: dict, default: int = 120) -> int:
@@ -177,8 +233,15 @@ def _anthropic_response_to_internal(data: dict) -> InternalOutputMessage:
     content_blocks = data.get("content", [])
     text_parts = [block.get("text", "") for block in content_blocks if block.get("type") == "text"]
     reasoning_parts = []
+    redacted_thinking: list[str] = []
     for block in content_blocks:
+        if not isinstance(block, dict):
+            continue
         block_type = block.get("type")
+        if block_type == "redacted_thinking":
+            data_val = block.get("data")
+            if data_val:
+                redacted_thinking.append(str(data_val))
         if block_type in ("thinking", "redacted_thinking", "reasoning"):
             reasoning_text = block.get("thinking") or block.get("text") or block.get("reasoning") or ""
             if reasoning_text:
@@ -190,6 +253,9 @@ def _anthropic_response_to_internal(data: dict) -> InternalOutputMessage:
     usage = data.get("usage", {})
     input_tokens = usage.get("input_tokens", 0) or 0
     output_tokens = usage.get("output_tokens", 0) or 0
+    cache_read = usage.get("cache_read_input_tokens", 0) or 0
+    cache_create = usage.get("cache_creation_input_tokens", 0) or 0
+    normalized_prompt_tokens = input_tokens + cache_read + cache_create
     tool_calls = []
     for tool_use in tool_uses:
         tool_id = str(tool_use.get("id", ""))
@@ -219,17 +285,20 @@ def _anthropic_response_to_internal(data: dict) -> InternalOutputMessage:
         text=text,
         reasoning=reasoning,
         reasoning_signature=reasoning_signature,
+        redacted_thinking=redacted_thinking,
         tool_calls=tool_calls,
         finish_reason=_finish_reason_from_anthropic(data.get("stop_reason", "end_turn")),
         usage={
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
-            "prompt_tokens": input_tokens,
+            "prompt_tokens": normalized_prompt_tokens,
             "completion_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens,
+            "total_tokens": normalized_prompt_tokens + output_tokens,
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_create,
             # 与 OpenAI 路径同名，保证缓存命中统计跨协议口径一致。
-            "prompt_cache_hit_tokens": usage.get("cache_read_input_tokens", 0) or 0,
-            "prompt_cache_miss_tokens": usage.get("cache_creation_input_tokens", 0) or 0,
+            "prompt_cache_hit_tokens": cache_read,
+            "prompt_cache_miss_tokens": cache_create,
         },
         raw=data,
     )
@@ -246,7 +315,12 @@ def anthropic_body_from_internal(internal: InternalRequest) -> tuple[list, dict]
         body["tools"] = tools
     if internal.tool_choice is not None:
         body["tool_choice"] = internal.tool_choice
-    for key in ("stop_sequences", "top_p", "top_k"):
+    if "stop_sequences" in internal.extra and internal.extra["stop_sequences"] is not None:
+        body["stop_sequences"] = internal.extra["stop_sequences"]
+    elif "stop" in internal.extra and internal.extra["stop"] is not None:
+        stop_val = internal.extra["stop"]
+        body["stop_sequences"] = list(stop_val) if isinstance(stop_val, list) else [str(stop_val)]
+    for key in ("top_p", "top_k", "anthropic_thinking"):
         if key in internal.extra:
             body[key] = internal.extra[key]
     return anthropic_messages, body

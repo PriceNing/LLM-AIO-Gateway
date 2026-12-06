@@ -30,12 +30,14 @@ def _db_path() -> str:
 def init_db(path: Optional[str] = None) -> None:
     """Initialize database: create tables if not exist, enable WAL."""
     global DB_PATH, _initialized
-    if path:
-        DB_PATH = path
-    db_file = Path(_db_path())
-    if str(db_file) != ":memory:" and db_file.parent != Path("."):
-        db_file.parent.mkdir(parents=True, exist_ok=True)
     with _lock:
+        if path and path != DB_PATH:
+            close_all_thread_connections()
+        if path:
+            DB_PATH = path
+        db_file = Path(_db_path())
+        if str(db_file) != ":memory:" and db_file.parent != Path("."):
+            db_file.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(_db_path())
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -255,6 +257,7 @@ def _migrate_image_generation(conn: sqlite3.Connection) -> None:
         "workflow": "TEXT NOT NULL DEFAULT '{}'",
         "workflow_mapping": "TEXT NOT NULL DEFAULT '{}'",
         "poll_interval": "REAL NOT NULL DEFAULT 1.0",
+        "image_param_profile": "TEXT NOT NULL DEFAULT ''",
     }.items():
         if column not in generator_columns:
             conn.execute(f"ALTER TABLE image_generators ADD COLUMN {column} {ddl}")
@@ -344,6 +347,8 @@ def _ensure_init() -> None:
 # SQLite 连接不能跨线程使用，因此按线程缓存；DB 路径变化时（测试切换
 # 临时库、运行时改配置）自动重建。
 _thread_local = threading.local()
+_conn_lock = threading.Lock()
+_open_connections: set[sqlite3.Connection] = set()
 
 
 def _thread_connection() -> sqlite3.Connection:
@@ -352,12 +357,18 @@ def _thread_connection() -> sqlite3.Connection:
     if conn is not None and getattr(_thread_local, "path", None) == path:
         return conn
     if conn is not None:
+        with _conn_lock:
+            _open_connections.discard(conn)
         with suppress(Exception):
             conn.close()
-    conn = sqlite3.connect(path, timeout=10)
+    conn = sqlite3.connect(path, timeout=10, isolation_level="IMMEDIATE", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
+    with _conn_lock:
+        _open_connections.add(conn)
     _thread_local.conn = conn
     _thread_local.path = path
     return conn
@@ -366,6 +377,8 @@ def _thread_connection() -> sqlite3.Connection:
 def _drop_thread_connection() -> None:
     conn = getattr(_thread_local, "conn", None)
     if conn is not None:
+        with _conn_lock:
+            _open_connections.discard(conn)
         with suppress(Exception):
             conn.close()
     _thread_local.conn = None
@@ -376,6 +389,21 @@ def _drop_thread_connection() -> None:
 def close_thread_connection() -> None:
     """Release this thread's cached connection. Used on worker shutdown and in tests."""
     _drop_thread_connection()
+
+
+def close_all_thread_connections() -> None:
+    """Close every tracked SQLite thread connection (shutdown / DB path switch)."""
+    with _conn_lock:
+        conns = list(_open_connections)
+        _open_connections.clear()
+    for conn in conns:
+        with suppress(Exception):
+            conn.execute("PRAGMA optimize")
+        with suppress(Exception):
+            conn.close()
+    _thread_local.conn = None
+    _thread_local.path = None
+    _thread_local.depth = 0
 
 
 def _current_task_token():
@@ -408,11 +436,19 @@ def run_storage_maintenance() -> dict:
         retention_days = 30
     cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))).strftime("%Y-%m-%d %H:%M:%S")
     purged = delete_request_records_before(cutoff)
+    with get_db() as db:
+        try:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            with suppress(sqlite3.OperationalError):
+                db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        with suppress(sqlite3.OperationalError):
+            db.execute("PRAGMA optimize")
     return {"logs_trimmed": trimmed, "records_purged": purged, "log_keep": keep, "cutoff": cutoff}
 
 
 @contextmanager
-def get_db():
+def get_db(*, write: bool = False):
     """Yield the per-thread connection, reusing it across requests.
 
     以前每个数据库操作都新建连接并重设 PRAGMA；复用连接可去掉这部分固定开销（P1）。
@@ -435,13 +471,18 @@ def get_db():
                 "the outer block awaited while holding the thread connection, "
                 "which would share one uncommitted transaction across tasks"
             )
-        yield _thread_local.conn
+        conn = _thread_local.conn
+        if write and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        yield conn
         return
 
     conn = _thread_connection()
     _thread_local.depth = 1
     _thread_local.owner = _current_task_token()
     try:
+        if write and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception as exc:
@@ -554,6 +595,7 @@ CREATE TABLE IF NOT EXISTS image_generators (
     workflow TEXT NOT NULL DEFAULT '{}',
     workflow_mapping TEXT NOT NULL DEFAULT '{}',
     poll_interval REAL NOT NULL DEFAULT 1.0,
+    image_param_profile TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
@@ -626,6 +668,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_reqlog_ts ON request_logs(timestamp);
 CREATE INDEX IF NOT EXISTS idx_reqlog_endpoint ON request_logs(endpoint);
+CREATE INDEX IF NOT EXISTS idx_reqlog_username_id ON request_logs(username, id);
+CREATE INDEX IF NOT EXISTS idx_reqlog_status_id ON request_logs(status, id);
 CREATE TABLE IF NOT EXISTS model_registry (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     url TEXT NOT NULL DEFAULT '',
@@ -705,7 +749,7 @@ def increment_global_stats(
     - rejected_calls +1 when auth/allow-list rejected
     - cancelled_calls +1 when client disconnected
     """
-    with get_db() as db:
+    with get_db(write=True) as db:
         for key in (
             "total_calls",
             "failed_calls",
@@ -760,7 +804,7 @@ def increment_image_generation_stats(success: bool, image_count: int = 0, image_
 
 def reset_global_stats() -> None:
     today = date.today().isoformat()
-    with get_db() as db:
+    with get_db(write=True) as db:
         for key in (
             "total_calls",
             "failed_calls",
@@ -1032,33 +1076,53 @@ def _bucket_for_timestamp(timestamp: str, granularity: str) -> str:
     return local_dt.strftime(_HISTORY_STEP_FMT[granularity])
 
 
-def _zero_pad_timeline(rows, from_ts, to_ts, granularity, model_bucket_rows):
-    """Fill in missing buckets so the timeline has no gaps."""
+_MAX_HISTORY_BUCKETS = 2000
+
+
+def _build_history_buckets(
+    from_ts: str,
+    to_ts: str,
+    granularity: str,
+    *,
+    max_buckets: Optional[int] = None,
+) -> list[str]:
     step_fmt = _HISTORY_STEP_FMT[granularity]
     delta = _HISTORY_DELTA[granularity]
-
     start = _parse_history_boundary(from_ts, end_of_day=False)
     end = _parse_history_boundary(to_ts, end_of_day=True)
-
-    # Build a dict from bucket -> row data
-    row_map = {r["bucket"] or "": r for r in rows}
-    model_map = {}
-    for r in model_bucket_rows:
-        model_map.setdefault(r["bucket"] or "", []).append(r)
-
-    all_buckets = []
+    if start > end:
+        return []
+    all_buckets: list[str] = []
     cur = start
     while cur <= end:
-        b = cur.strftime(step_fmt)
-        all_buckets.append(b)
+        all_buckets.append(cur.strftime(step_fmt))
+        if max_buckets is not None and len(all_buckets) > max_buckets:
+            raise ValueError(f"date range produces too many buckets (max {max_buckets})")
         if granularity == "month":
-            # Advance to the first day of the next month; avoid day overflow
             if cur.month == 12:
                 cur = cur.replace(year=cur.year + 1, month=1, day=1)
             else:
                 cur = cur.replace(month=cur.month + 1, day=1)
         else:
             cur += delta
+    if granularity == "week":
+        end_bucket = end.strftime(step_fmt)
+        if not all_buckets or all_buckets[-1] != end_bucket:
+            all_buckets.append(end_bucket)
+            if max_buckets is not None and len(all_buckets) > max_buckets:
+                raise ValueError(f"date range produces too many buckets (max {max_buckets})")
+    return all_buckets
+
+
+def _zero_pad_timeline(rows, from_ts, to_ts, granularity, model_bucket_rows, *, max_buckets: Optional[int] = None):
+    """Fill in missing buckets so the timeline has no gaps."""
+    all_buckets = _build_history_buckets(from_ts, to_ts, granularity, max_buckets=max_buckets)
+
+    # Build a dict from bucket -> row data
+    row_map = {r["bucket"] or "": r for r in rows}
+    model_map = {}
+    for r in model_bucket_rows:
+        model_map.setdefault(r["bucket"] or "", []).append(r)
 
     padded_rows = []
     padded_model_rows = []
@@ -1078,7 +1142,13 @@ def _zero_pad_timeline(rows, from_ts, to_ts, granularity, model_bucket_rows):
     return padded_rows, all_buckets, padded_model_rows
 
 
-def get_history_stats(from_ts: str, to_ts: str, granularity: str = "day") -> dict:
+def get_history_stats(
+    from_ts: str,
+    to_ts: str,
+    granularity: str = "day",
+    *,
+    max_buckets: Optional[int] = None,
+) -> dict:
     """Aggregate historical stats by granularity. Returns timeline + model breakdown.
 
     按秒 ``GROUP BY timestamp`` 的分组基数≈行数（实测 5,044 行里 4,847 个不同
@@ -1086,6 +1156,7 @@ def get_history_stats(from_ts: str, to_ts: str, granularity: str = "day") -> dic
     model 分布、趋势矩阵全部由它在 Python 侧分桶派生（P4/P5）。
     """
     from_query, to_query, _, _ = _history_query_bounds(from_ts, to_ts)
+    _build_history_buckets(from_ts, to_ts, granularity, max_buckets=max_buckets)
     with get_db() as db:
         # User breakdown for the period
         user_rows = db.execute("""
@@ -1151,7 +1222,9 @@ def get_history_stats(from_ts: str, to_ts: str, granularity: str = "day") -> dic
     model_bucket_rows = [bucket_model_rows[key] for key in sorted(bucket_model_rows)]
 
     # Zero-pad the timeline so every bucket is present
-    rows, bucket_labels, model_bucket_rows = _zero_pad_timeline(rows, from_ts, to_ts, granularity, model_bucket_rows)
+    rows, bucket_labels, model_bucket_rows = _zero_pad_timeline(
+        rows, from_ts, to_ts, granularity, model_bucket_rows, max_buckets=max_buckets,
+    )
 
     timeline = {
         "labels": [r["bucket"] or "" for r in rows],
@@ -1216,7 +1289,7 @@ def delete_request_records_before(ts: str) -> int:
 
 
 def increment_user_usage(username: str, api_key_value: str, success: bool, tokens: int = 0) -> None:
-    with get_db() as db:
+    with get_db(write=True) as db:
         db.execute("UPDATE users SET total_calls = total_calls + 1, total_tokens = total_tokens + ? WHERE username = ?", (tokens, username))
         if not success:
             db.execute("UPDATE users SET failed_calls = failed_calls + 1 WHERE username = ?", (username,))
@@ -1387,6 +1460,7 @@ IMAGE_GENERATOR_DEFAULTS = {
     "backend_type": "existing_model", "provider_model": "", "api_base": "",
     "model": "", "api_key": "", "timeout": 180, "enabled": True,
     "workflow": {}, "workflow_mapping": {}, "poll_interval": 1.0,
+    "image_param_profile": "",
 }
 
 
@@ -1403,6 +1477,7 @@ def _image_generator_from_row(row: sqlite3.Row) -> dict:
         data["poll_interval"] = float(data.get("poll_interval") or 1.0)
     except (TypeError, ValueError):
         data["poll_interval"] = 1.0
+    data["image_param_profile"] = str(data.get("image_param_profile") or "")
     return data
 
 
@@ -1423,7 +1498,7 @@ def upsert_image_generator(generator_id: str, config: dict) -> dict:
     if not generator_id:
         raise ValueError("image generator id is required")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    with get_db() as db:
+    with get_db(write=True) as db:
         row = db.execute("SELECT * FROM image_generators WHERE id = ?", (generator_id,)).fetchone()
         merged = dict(IMAGE_GENERATOR_DEFAULTS)
         if row:
@@ -1443,14 +1518,15 @@ def upsert_image_generator(generator_id: str, config: dict) -> dict:
             merged["poll_interval"] = max(0.2, min(10.0, float(merged.get("poll_interval") or 1.0)))
         except (TypeError, ValueError):
             merged["poll_interval"] = 1.0
+        merged["image_param_profile"] = str(merged.get("image_param_profile") or "").strip().lower()
         merged["enabled"] = _to_bool(merged.get("enabled", True))
         if merged["enabled"]:
             db.execute("UPDATE image_generators SET enabled = 0 WHERE id <> ?", (generator_id,))
-        values = (merged["backend_type"], merged["provider_model"], merged["api_base"], merged["model"], merged["api_key"], merged["timeout"], json.dumps(merged["workflow"], ensure_ascii=False), json.dumps(merged["workflow_mapping"], ensure_ascii=False), merged["poll_interval"], 1 if merged["enabled"] else 0, now)
+        values = (merged["backend_type"], merged["provider_model"], merged["api_base"], merged["model"], merged["api_key"], merged["timeout"], json.dumps(merged["workflow"], ensure_ascii=False), json.dumps(merged["workflow_mapping"], ensure_ascii=False), merged["poll_interval"], merged["image_param_profile"], 1 if merged["enabled"] else 0, now)
         if row:
-            db.execute("UPDATE image_generators SET backend_type=?, provider_model=?, api_base=?, model=?, api_key=?, timeout=?, workflow=?, workflow_mapping=?, poll_interval=?, enabled=?, updated_at=? WHERE id=?", values + (generator_id,))
+            db.execute("UPDATE image_generators SET backend_type=?, provider_model=?, api_base=?, model=?, api_key=?, timeout=?, workflow=?, workflow_mapping=?, poll_interval=?, image_param_profile=?, enabled=?, updated_at=? WHERE id=?", values + (generator_id,))
         else:
-            db.execute("INSERT INTO image_generators (id, backend_type, provider_model, api_base, model, api_key, timeout, workflow, workflow_mapping, poll_interval, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (generator_id,) + values[:-1] + (now, now))
+            db.execute("INSERT INTO image_generators (id, backend_type, provider_model, api_base, model, api_key, timeout, workflow, workflow_mapping, poll_interval, image_param_profile, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (generator_id,) + values[:-1] + (now, now))
         return _image_generator_from_row(db.execute("SELECT * FROM image_generators WHERE id = ?", (generator_id,)).fetchone())
 
 
@@ -1461,7 +1537,7 @@ def delete_image_generator(generator_id: str) -> bool:
 
 def set_model_image_generation(model_id: str, enabled: bool) -> bool:
     mid = parse_model_id(model_id)
-    with get_db() as db:
+    with get_db(write=True) as db:
         if mid.is_composite:
             cur = db.execute("UPDATE provider_models SET image_generation = ? WHERE provider_id = ? AND model_id = ?", ("1" if enabled else "", mid.provider_id, mid.model_name))
             # Older admin pages could prepend the provider to an already
@@ -1525,7 +1601,7 @@ def set_model_capabilities(model_id: str, capabilities: dict) -> bool:
     if rejected:
         raise ValueError(f"invalid capability values: {', '.join(rejected)}")
     mid = parse_model_id(model_id)
-    with get_db() as db:
+    with get_db(write=True) as db:
         if mid.is_composite:
             rows = db.execute(
                 "SELECT provider_id, model_id, capabilities FROM provider_models WHERE provider_id = ? AND model_id = ?",
@@ -1729,8 +1805,8 @@ def reset_model_responses_capability(provider_id: str | None = None, model: str 
         elif model:
             model_name = parse_model_id(model).model_name
             cursor = db.execute(
-                reset_sql + " WHERE model_id IN (?, ?) OR model_name = ?",
-                (model, model_name, model_name),
+                reset_sql + " WHERE model_id IN (?, ?) OR model_name IN (?, ?)",
+                (model, model_name, model, model_name),
             )
         else:
             cursor = db.execute(reset_sql + " WHERE provider_id = ?", (provider_id,))
@@ -1744,7 +1820,7 @@ def update_model_responses_tool_types(provider_id: str, model: str, tool_types: 
 
 
 def add_provider(provider: dict) -> dict:
-    with get_db() as db:
+    with get_db(write=True) as db:
         try:
             provider_options_json = json.dumps(provider.get("provider_options", {}), ensure_ascii=False)
             upstream_headers_json = json.dumps(provider.get("upstream_headers", {}), ensure_ascii=False)
@@ -1774,33 +1850,17 @@ def add_provider(provider: dict) -> dict:
                     "1" if m.get("image_generation") else "",
                 )
             )
-    options = _normalize_provider_request_options(provider)
-    return {
-        "id": provider["id"],
-        "name": provider["name"],
-        "provider_type": provider.get("provider_type", "openai"),
-        "api_base": provider.get("api_base", ""),
-        "api_key": provider.get("api_key", ""),
-        "enabled": provider.get("enabled", True),
-        "provider_options": provider.get("provider_options", {}),
-        "upstream_headers": provider.get("upstream_headers", {}),
-        **options,
-        "force_chat_completions": bool(provider.get("force_chat_completions", False)),
-        "models": [
-            {
-                "id": m["id"],
-                "name": m.get("name", m["id"]),
-                "enabled": m.get("enabled", True),
-                "preprocessor": m.get("preprocessor", ""),
-                "image_generation": bool(m.get("image_generation")),
-            }
-            for m in provider.get("models", [])
-        ]
-    }
+            if isinstance(m.get("capabilities"), dict) and m["capabilities"]:
+                merge_upstream_model_capabilities(db, provider["id"], m["id"], m["capabilities"])
+        row = db.execute("SELECT * FROM providers WHERE id = ?", (provider["id"],)).fetchone()
+        p = _provider_from_row(row)
+        models_rows = db.execute("SELECT * FROM provider_models WHERE provider_id = ? ORDER BY model_id", (provider["id"],)).fetchall()
+        p["models"] = [_model_from_row(m) for m in models_rows]
+        return p
 
 
 def update_provider(provider_id: str, updates: dict) -> Optional[dict]:
-    with get_db() as db:
+    with get_db(write=True) as db:
         existing = db.execute("SELECT 1 FROM providers WHERE id = ?", (provider_id,)).fetchone()
         if not existing:
             return None
@@ -1848,8 +1908,15 @@ def update_provider(provider_id: str, updates: dict) -> Optional[dict]:
                         "INSERT OR IGNORE INTO provider_models (provider_id, model_id, model_name, enabled, preprocessor, image_generation) VALUES (?, ?, ?, ?, ?, ?)",
                         (provider_id, m["id"], m.get("name", m["id"]), 1 if m.get("enabled", True) else 0, m.get("preprocessor", ""), "1" if m.get("image_generation") else "")
                     )
+                if isinstance(m.get("capabilities"), dict) and m["capabilities"]:
+                    merge_upstream_model_capabilities(db, provider_id, m["id"], m["capabilities"])
         if any(key in updates for key in {"api_base", "api_key", "provider_type", "models"}):
-            db.execute("UPDATE provider_models SET responses_status = 'unknown', responses_checked_at = '', responses_expires_at = '', responses_streaming = 0, responses_streaming_status = 'unknown', responses_tool_types = '[]', responses_error = '' WHERE provider_id = ?", (provider_id,))
+            db.execute(
+                "UPDATE provider_models SET responses_status = 'unknown', responses_checked_at = '', responses_expires_at = '', "
+                "responses_streaming = 0, responses_streaming_status = 'unknown', responses_tool_types = '[]', responses_error = '', "
+                "responses_tools_status = 'unknown', responses_tools_expires_at = '' WHERE provider_id = ?",
+                (provider_id,),
+            )
         # Fetch updated state within same transaction
         row = db.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)).fetchone()
         if not row:
@@ -1935,7 +2002,7 @@ def find_provider_by_model(model_id: str) -> Optional[dict]:
     Supports exact provider/model composite matching; without a prefix, returns the first matching provider.
     """
     mid = parse_model_id(model_id)
-    with get_db() as db:
+    with get_db(write=True) as db:
         if mid.provider_id:
             row = db.execute("""
                 SELECT p.* FROM providers p
@@ -2085,6 +2152,7 @@ def list_request_logs(
     username: Optional[str] = None,
     status: Optional[str] = None,
     request_id: Optional[str] = None,
+    include_bodies: bool = True,
 ) -> list:
     return request_logs_db.list_request_logs(
         get_db,
@@ -2094,6 +2162,7 @@ def list_request_logs(
         username=username,
         status=status,
         request_id=request_id,
+        include_bodies=include_bodies,
     )
 
 

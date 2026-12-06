@@ -373,6 +373,8 @@ async def run_image_bridge(
     adapter_provider_id = planner_provider_id
 
     requested_image_invocations = image_bridge_invocations(output)
+    if not requested_image_invocations:
+        return None
     max_image_invocations = 8
     image_invocations = requested_image_invocations[:max_image_invocations]
     skipped_initial_invocations = requested_image_invocations[max_image_invocations:]
@@ -403,10 +405,70 @@ async def run_image_bridge(
         output, adapter_provider_id
     )
 
-    # 纯模型驱动：模型没调用生图工具就直接 passthrough（返回 None），
-    # 不追加指令、不强制 tool_choice、不 502。
     if not image_invocations:
-        return None
+        budget_notice = "Image generation budget for this conversation has been reached."
+        output.tool_calls = [
+            call for call in output.tool_calls
+            if call.name != IMAGE_BRIDGE_TOOL_NAME
+            and not (call.name == "exec" and image_call_arguments_list_from_exec(call.arguments))
+        ]
+        if not has_client_image_exec_tool and all_initial_calls_are_images:
+            append_image_bridge_results(
+                internal,
+                [],
+                failed=[(call, args, budget_notice) for call, args in requested_image_invocations],
+            )
+            internal.tools = [
+                tool for tool in internal.tools if tool.name != IMAGE_BRIDGE_TOOL_NAME
+            ]
+            remaining_tools = internal.chat_tools()
+            if remaining_tools:
+                internal.extra["tools"] = remaining_tools
+            else:
+                internal.extra.pop("tools", None)
+            try:
+                final_msg, _, cont_provider = await call_model(
+                    policy, internal, temperature=temperature, max_tokens=max_tokens,
+                    log_label=f"{log_label}.budget_exhausted",
+                )
+                final_msg.tool_calls = [
+                    call for call in final_msg.tool_calls
+                    if call.name != IMAGE_BRIDGE_TOOL_NAME
+                    and not (call.name == "exec" and image_call_arguments_list_from_exec(call.arguments))
+                ]
+                snap = describe_upstream(final_msg, cont_provider)
+                bridge_upstream_details = merge_upstream(bridge_upstream_details, snap[0])
+                _, bridge_final_model, bridge_final_provider = snap
+                if not (final_msg.text or "").strip() and not final_msg.tool_calls:
+                    final_msg.text = budget_notice
+                output = final_msg
+            except Exception:
+                if not (output.text or "").strip():
+                    output.text = budget_notice
+                output.finish_reason = "stop"
+        else:
+            if not output.tool_calls:
+                output.text = f"{output.text.rstrip()}\n\n{budget_notice}".strip() if output.text else budget_notice
+                output.finish_reason = "stop"
+        details = apply_outcome_to_details({
+            **base_details,
+            **bridge_upstream_details,
+            "responses_mode": "image_bridge_budget_exhausted",
+            "status": "ok",
+        }, success=True)
+        return ImageBridgeOutcome(
+            image_output=output,
+            display_mode="passthrough",
+            image_results=[],
+            stored_images=[],
+            artifacts=[],
+            tokens=int((output.usage or {}).get("total_tokens", 0) or 0),
+            usage=dict(output.usage or {}),
+            details=details,
+            request_status=details.get("status", "ok"),
+            bridge_final_model=bridge_final_model,
+            bridge_final_provider=bridge_final_provider,
+        )
 
     image_results = []
     stored_images: list[StoredImageResult] = []
@@ -441,9 +503,17 @@ async def run_image_bridge(
         }
         on_progress(progress_details)
 
-    initial_outcomes = await execute_invocations(
-        invocations=image_invocations, progress=record_image_progress,
-    )
+    completed_initial_execution = False
+    try:
+        initial_outcomes = await execute_invocations(
+            invocations=image_invocations, progress=record_image_progress,
+        )
+        completed_initial_execution = True
+    finally:
+        if not completed_initial_execution and image_invocations:
+            refund_image_generation_budget(
+                getattr(policy, "conv_key", "") or "", len(image_invocations)
+            )
     image_invocation_attempt_count += len(initial_outcomes)
     for outcome in initial_outcomes:
         call, args = outcome.call, outcome.arguments
@@ -569,6 +639,8 @@ async def run_image_bridge(
                     getattr(policy, "conv_key", "") or "-",
                 )
                 fresh_images = fresh_images[:budget_allowed_round]
+                if not fresh_images and len(pending_images) == len(continuation.tool_calls):
+                    force_without_image_tool = True
             _log.info(
                 "[image_generation.continuation_images] round=%d requested=%d fresh=%d",
                 continuation_round, len(pending_images), len(fresh_images),
@@ -612,9 +684,17 @@ async def run_image_bridge(
                 }
                 on_progress(progress_details)
 
-            round_outcomes = await execute_invocations(
-                invocations=fresh_images, progress=record_continuation_progress,
-            )
+            completed_round_execution = False
+            try:
+                round_outcomes = await execute_invocations(
+                    invocations=fresh_images, progress=record_continuation_progress,
+                )
+                completed_round_execution = True
+            finally:
+                if not completed_round_execution and fresh_images:
+                    refund_image_generation_budget(
+                        getattr(policy, "conv_key", "") or "", len(fresh_images)
+                    )
             image_invocation_attempt_count += len(round_outcomes)
             for outcome in round_outcomes:
                 call, args = outcome.call, outcome.arguments
@@ -720,8 +800,8 @@ async def run_image_bridge(
         for key in set(output.usage) | set(continuation_usage)
     }
     tokens = combined_usage.get("total_tokens", planner_tokens + continuation_tokens)
-    image_output, display_mode = render_client_output(
-        image_results, stored_images, image_artifacts, combined_usage,
+    image_output, display_mode = await anyio.to_thread.run_sync(
+        partial(render_client_output, image_results, stored_images, image_artifacts, combined_usage)
     )
     image_output = merge_image_bridge_output(planner_output_final, image_output)
     details = {

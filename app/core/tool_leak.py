@@ -24,6 +24,7 @@ message 正文里下发。下游 harness（Codex/Claude Code 等）只认结构�
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Iterable
 
@@ -95,7 +96,12 @@ def _coerce(value: str, schema: Any) -> Any:
         return raw
     if typ in ("integer", "number"):
         try:
-            return int(raw) if typ == "integer" else (int(raw) if re.fullmatch(r"[-+]?\d+", raw) else float(raw))
+            if typ == "integer":
+                return int(raw)
+            if re.fullmatch(r"[-+]?\d+", raw):
+                return int(raw)
+            val = float(raw)
+            return val if math.isfinite(val) else _FAIL
         except ValueError:
             return _FAIL
     if typ == "boolean":
@@ -105,9 +111,16 @@ def _coerce(value: str, schema: Any) -> Any:
         if low in ("false", "0", "no"):
             return False
         return _FAIL
-    if typ in ("object", "array"):
+    if typ == "object":
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else _FAIL
+        except (TypeError, ValueError):
+            return _FAIL
+    if typ == "array":
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, list) else _FAIL
         except (TypeError, ValueError):
             return _FAIL
     return _FAIL
@@ -193,7 +206,7 @@ def repair_output(output: Any, tools: Iterable[Any]) -> int:
     import uuid
 
     for block in blocks:
-        arguments = json.dumps(block["arguments"], ensure_ascii=False)
+        arguments = json.dumps(block["arguments"], ensure_ascii=False, allow_nan=False)
         call_id = "call_" + uuid.uuid4().hex[:24]
         output.tool_calls.append(InternalToolCallOutput(
             id=call_id,

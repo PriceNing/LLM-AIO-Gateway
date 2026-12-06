@@ -220,7 +220,8 @@ def test_unsigned_thinking_dropped_for_anthropic_upstream():
 
 def test_reasoning_only_assistant_message_skipped_for_anthropic_upstream():
     """仅含无签名 reasoning 的 assistant 消息投影后为空 content，
-    直接发送会被 Anthropic 以 'non-empty content' 拒绝，必须整条跳过。"""
+    直接发送会被 Anthropic 以 'non-empty content' 拒绝，必须整条跳过，
+    且相邻的两个 user 轮会按 Anthropic 交替轮次契约合并。"""
     messages = openai_messages_to_ir([
         {"role": "user", "content": "q"},
         {"role": "assistant", "content": None, "reasoning_content": "hidden only"},
@@ -228,9 +229,9 @@ def test_reasoning_only_assistant_message_skipped_for_anthropic_upstream():
     ])
     anthropic_messages, _ = ir_to_anthropic_messages(messages)
     roles = [m["role"] for m in anthropic_messages]
-    assert roles == ["user", "user"], "空 content 的 assistant 消息未被跳过"
-    for msg in anthropic_messages:
-        assert any(block.get("text") or block.get("type") != "text" for block in msg["content"])
+    assert roles == ["user"], "空 content 的 assistant 消息未被跳过并合并相邻 user"
+    texts = [block.get("text") for block in anthropic_messages[0]["content"] if block.get("type") == "text"]
+    assert texts == ["q", "q2"]
 
 
 def test_signed_thinking_kept_for_anthropic_upstream():
@@ -306,8 +307,10 @@ async def test_responses_error_sse_reuses_response_id():
     async for line in render_responses_error_sse(model="m", message="boom", response_id="resp_fixed"):
         frames.append(line)
     joined = "".join(frames)
-    completed = json.loads([f for f in frames if "response.completed" in f][0][len("data: "):])
-    assert completed["response"]["id"] == "resp_fixed"
+    failed = json.loads([f for f in frames if "response.failed" in f][0].split("data: ", 1)[1])
+    assert failed["response"]["id"] == "resp_fixed"
+    assert failed["response"]["status"] == "failed"
+    assert failed["response"]["error"]["message"] == "boom"
     assert "resp_fixed" in joined
 
 

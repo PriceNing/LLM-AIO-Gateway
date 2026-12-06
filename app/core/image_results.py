@@ -218,8 +218,28 @@ def find_image_result(token: str, *, directory: Path | None = None) -> StoredIma
     if not _TOKEN_RE.fullmatch(str(token or "")):
         return None
     target = (directory or image_result_directory()).resolve()
+    ttl_seconds = max(60, int(get_default("image_result_ttl_seconds", 86400)))
+    now = time.time()
     for mime_type, extension in _MIME_EXTENSIONS.items():
         path = target / f"{token}.{extension}"
         if path.is_file():
+            try:
+                if now - path.stat().st_mtime > ttl_seconds:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        _note_cleanup_failure("expired_find_unlink", path, exc)
+                    return None
+            except OSError:
+                return None
             return StoredImageResult(token=token, path=path, mime_type=mime_type)
     return None
+
+
+def cleanup_image_results(*, directory: Path | None = None) -> None:
+    """Trigger TTL/capacity cleanup on the durable image results directory."""
+    target = (directory or image_result_directory()).resolve()
+    if not target.is_dir():
+        return
+    with _lock:
+        _cleanup(target, now=time.time())

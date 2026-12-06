@@ -1,7 +1,7 @@
 import uuid
 
 from app.adapters.streaming import iter_stream_async
-from app.core.output import InternalOutputEvent
+from app.core.output import InternalOutputEvent, aclose_async_iterator
 from app.core.think import extract_and_strip_think
 from app.core.tool_args import sanitize_args, StreamingArgsSanitizer
 from app.services.lite_llm import create_chat_completion_stream
@@ -43,7 +43,7 @@ def _tool_call_to_dict(tool_call) -> dict:
     else:
         fn = getattr(tool_call, "function", None)
         data = {
-            "index": getattr(tool_call, "index", 0),
+            "index": getattr(tool_call, "index", None),
             "id": getattr(tool_call, "id", None),
             "type": getattr(tool_call, "type", "function"),
             "function": {
@@ -121,6 +121,7 @@ async def iter_openai_chat_output_events(
         "overflowed": False,
     }
     tool_states: dict[int, dict] = {}
+    tool_index_aliases: dict[int, int] = {}
     finish_reason = None
     saw_output = False
     saw_finish = False
@@ -128,12 +129,14 @@ async def iter_openai_chat_output_events(
     saw_reasoning_output = False
     tolerated_tail_error = False
 
+    inner_chunks = iter_stream_async(stream_func)
     try:
-        async for chunk in iter_stream_async(stream_func):
+        async for chunk in inner_chunks:
             async for event in _events_from_openai_chunk(
                 chunk,
                 model=model,
                 tool_states=tool_states,
+                tool_index_aliases=tool_index_aliases,
                 think_state=think_state,
             ):
                 if event.kind in ("text_delta", "reasoning_delta", "tool_call_start", "tool_call_arguments_delta", "usage"):
@@ -162,6 +165,8 @@ async def iter_openai_chat_output_events(
             )
         else:
             raise
+    finally:
+        await aclose_async_iterator(inner_chunks)
 
     if think_state["buf"]:
         # 未闭合的、但已明确以 <think> 开始的块仍属于 reasoning，不能泄漏到
@@ -237,18 +242,26 @@ async def iter_openai_chat_output_events(
             reasoning_only=bool(saw_reasoning_output and not saw_answer_output),
         )
 
+    default_finish = "tool_calls" if tool_states else "stop"
     _app_log.debug(
         "[openai_stream_adapter] DONE provider=%s model=%s finish_reason=%s tool_calls=%d tolerated_tail_error=%s",
         provider_id or "",
         model,
-        finish_reason or "stop",
+        finish_reason or default_finish,
         len(tool_states),
         tolerated_tail_error,
     )
-    yield InternalOutputEvent(kind="message_done", finish_reason=finish_reason or "stop")
+    yield InternalOutputEvent(kind="message_done", finish_reason=finish_reason or default_finish)
 
 
-async def _events_from_openai_chunk(chunk, *, model, tool_states: dict[int, dict], think_state: dict):
+async def _events_from_openai_chunk(
+    chunk,
+    *,
+    model,
+    tool_states: dict[int, dict],
+    think_state: dict,
+    tool_index_aliases: dict[int, int] | None = None,
+):
     finish_reason = None
     choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
     if choice:
@@ -320,20 +333,48 @@ async def _events_from_openai_chunk(chunk, *, model, tool_states: dict[int, dict
                 _tool_log.debug("[openai_stream_adapter] raw tool_calls count=%d model=%s", len(tool_calls), model)
                 for tc in tool_calls:
                     tc_dict = _tool_call_to_dict(tc)
+                    fn = tc_dict.get("function") or {}
+                    tc_id = tc_dict.get("id") or ""
+                    name = fn.get("name") or ""
+                    args_delta = fn.get("arguments") or ""
                     raw_index = tc_dict.get("index")
+                    raw_explicit_idx: int | None = None
                     try:
                         idx = int(raw_index)
                     except (TypeError, ValueError):
                         # 上游把 index 发成 "abc"/None/dict 时不得让整流 ValueError
                         # （bug-2026-10-05 L-8）；按"缺 index"路径推断。
                         idx = _infer_tool_index(tc_dict, tool_states)
+                    else:
+                        if idx < 0:
+                            _tool_log.debug("[openai_stream_adapter] FILTERED spurious: id=%s idx=%s", tc_dict.get("id"), idx)
+                            continue
+                        raw_explicit_idx = idx
+                        if tc_id:
+                            matched_idx = next(
+                                (
+                                    existing_idx
+                                    for existing_idx, existing_state in tool_states.items()
+                                    if existing_state.get("has_real_id") and existing_state.get("id") == tc_id
+                                ),
+                                None,
+                            )
+                            if matched_idx is not None:
+                                idx = matched_idx
+                            elif (
+                                idx in tool_states
+                                and tool_states[idx].get("has_real_id")
+                                and tool_states[idx].get("id") != tc_id
+                            ):
+                                # Some compatible providers emit index=0 for every parallel tool call.
+                                idx = _infer_tool_index(tc_dict, tool_states)
+                        elif tool_index_aliases is not None and idx in tool_index_aliases:
+                            idx = tool_index_aliases[idx]
                     if idx < 0:
                         _tool_log.debug("[openai_stream_adapter] FILTERED spurious: id=%s idx=%s", tc_dict.get("id"), idx)
                         continue
-                    fn = tc_dict.get("function") or {}
-                    tc_id = tc_dict.get("id") or ""
-                    name = fn.get("name") or ""
-                    args_delta = fn.get("arguments") or ""
+                    if raw_explicit_idx is not None and tool_index_aliases is not None:
+                        tool_index_aliases[raw_explicit_idx] = idx
                     if idx not in tool_states:
                         # 合成 id 必须全局唯一：旧实现用秒级时间戳+下标，两个并发用户
                         # 同一秒可碰撞，叠加 reasoning_tool_global_cache 的裸 id 索引会
@@ -343,6 +384,7 @@ async def _events_from_openai_chunk(chunk, *, model, tool_states: dict[int, dict
                         tool_states[idx] = {
                             "id": tc_id or f"fc_{synth}",
                             "call_id": call_id,
+                            "has_real_id": bool(tc_id),
                             "name": name,
                             "arguments": "",
                             "sanitizer": StreamingArgsSanitizer(),
@@ -364,6 +406,8 @@ async def _events_from_openai_chunk(chunk, *, model, tool_states: dict[int, dict
                     state = tool_states[idx]
                     if tc_id:
                         state["id"] = tc_id
+                        state["has_real_id"] = True
+                        state["call_id"] = tc_id if str(tc_id).startswith("call_") else f"call_{tc_id}"
                     if name:
                         state["name"] = name
                     if args_delta:
@@ -397,23 +441,44 @@ async def _events_from_openai_chunk(chunk, *, model, tool_states: dict[int, dict
 
     usage_obj = getattr(chunk, "usage", None)
     if usage_obj:
+        prompt_tokens = getattr(usage_obj, "prompt_tokens", 0) or 0
+        completion_tokens = getattr(usage_obj, "completion_tokens", 0) or 0
+        total_tokens = getattr(usage_obj, "total_tokens", 0) or 0
+        cache_hit = getattr(usage_obj, "prompt_cache_hit_tokens", 0) or 0
+        if not cache_hit:
+            prompt_details = getattr(usage_obj, "prompt_tokens_details", None)
+            if isinstance(prompt_details, dict):
+                cache_hit = int(prompt_details.get("cached_tokens", 0) or 0)
+            elif prompt_details is not None:
+                cache_hit = int(getattr(prompt_details, "cached_tokens", 0) or 0)
+        cache_miss = getattr(usage_obj, "prompt_cache_miss_tokens", 0) or 0
+        completion_details = getattr(usage_obj, "completion_tokens_details", None)
+        if isinstance(completion_details, dict):
+            reasoning_tokens = int(completion_details.get("reasoning_tokens", 0) or 0)
+        elif completion_details is not None:
+            reasoning_tokens = int(getattr(completion_details, "reasoning_tokens", 0) or 0)
+        else:
+            reasoning_tokens = 0
         _app_log.debug(
             "[openai_stream_adapter] usage prompt=%d completion=%d total=%d cache_hit=%d cache_miss=%d",
-            getattr(usage_obj, "prompt_tokens", 0) or 0,
-            getattr(usage_obj, "completion_tokens", 0) or 0,
-            getattr(usage_obj, "total_tokens", 0) or 0,
-            getattr(usage_obj, "prompt_cache_hit_tokens", 0) or 0,
-            getattr(usage_obj, "prompt_cache_miss_tokens", 0) or 0,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cache_hit,
+            cache_miss,
         )
+        usage_payload = {
+            "input_tokens": prompt_tokens,
+            "output_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "prompt_cache_hit_tokens": cache_hit,
+            "prompt_cache_miss_tokens": cache_miss,
+        }
+        if reasoning_tokens:
+            usage_payload["reasoning_tokens"] = reasoning_tokens
         yield InternalOutputEvent(
             kind="usage",
-            usage={
-                "input_tokens": getattr(usage_obj, "prompt_tokens", 0) or 0,
-                "output_tokens": getattr(usage_obj, "completion_tokens", 0) or 0,
-                "total_tokens": getattr(usage_obj, "total_tokens", 0) or 0,
-                "prompt_cache_hit_tokens": getattr(usage_obj, "prompt_cache_hit_tokens", 0) or 0,
-                "prompt_cache_miss_tokens": getattr(usage_obj, "prompt_cache_miss_tokens", 0) or 0,
-            },
+            usage=usage_payload,
             raw=chunk,
         )
 

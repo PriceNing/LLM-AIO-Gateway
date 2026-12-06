@@ -109,6 +109,15 @@ def thinking_fields_from_body(body: dict[str, Any] | None) -> dict[str, Any]:
         effort = reasoning.get("effort")
         if effort is not None and effort != "":
             fields["reasoning_effort"] = effort
+    anthropic_thinking = body.get("thinking")
+    if isinstance(anthropic_thinking, dict):
+        fields["anthropic_thinking"] = dict(anthropic_thinking)
+        if "enable_thinking" not in fields:
+            thinking_type = str(anthropic_thinking.get("type") or "").lower()
+            if thinking_type in ("enabled", "adaptive"):
+                fields["enable_thinking"] = True
+            elif thinking_type == "disabled":
+                fields["enable_thinking"] = False
     if "enable_thinking" not in fields:
         template_kwargs = fields.get("chat_template_kwargs")
         if isinstance(template_kwargs, dict) and "enable_thinking" in template_kwargs:
@@ -159,6 +168,11 @@ def _temperature_from_body(body: dict[str, Any]):
     _validate_numeric_field(body, "temperature")
     if "temperature" in body:
         return body.get("temperature")
+    if body.get("top_p") is not None:
+        return None
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and str(thinking.get("type") or "").lower() in ("enabled", "adaptive"):
+        return None
     return get_default("temperature", 0.7)
 
 
@@ -297,13 +311,30 @@ def _custom_tool_parameters(tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _namespace_tool_name(namespace: str, name: str) -> str:
+def _colliding_namespace_tool_names(tools: list[Any] | None) -> set[str]:
+    seen_namespaces: dict[str, set[str]] = {}
+    for tool in tools or []:
+        if not isinstance(tool, dict) or tool.get("type") != "namespace":
+            continue
+        namespace = str(tool.get("name") or "")
+        for sub_tool in tool.get("tools") or []:
+            if not isinstance(sub_tool, dict):
+                continue
+            sub_name = str(sub_tool.get("name") or "")
+            if sub_name:
+                seen_namespaces.setdefault(sub_name, set()).add(namespace)
+    return {name for name, nss in seen_namespaces.items() if len(nss) > 1}
+
+
+def _namespace_tool_name(namespace: str, name: str, *, colliding_names: set[str] | None = None) -> str:
     """Return the Chat-facing name for a Responses namespace function.
 
     Keep the original function name so Chat Completions models continue to see
-    Codex tools such as spawn_agent or imagegen. Namespace is restored on egress
-    through responses_namespace_tools, not by rewriting the tool identity.
+    Codex tools such as spawn_agent or imagegen, qualifying only when the same
+    short name appears across multiple namespaces.
     """
+    if colliding_names and name in colliding_names and namespace:
+        return f"{namespace}__{name}"
     return name
 
 
@@ -330,6 +361,7 @@ def _responses_custom_tool_to_chat_tool(tool: dict[str, Any], *, override_name: 
 def responses_tools_to_chat_tools(tools: list[Any] | None) -> list[dict[str, Any]]:
     converted = []
     names: set[str] = set()
+    colliding_names = _colliding_namespace_tool_names(tools)
 
     def append_unique(tool: dict[str, Any]) -> None:
         function = tool.get("function") if isinstance(tool.get("function"), dict) else {}
@@ -353,7 +385,9 @@ def responses_tools_to_chat_tools(tools: list[Any] | None) -> list[dict[str, Any
                 if not isinstance(sub_tool, dict):
                     continue
                 sub_type = sub_tool.get("type")
-                sub_name = _namespace_tool_name(namespace, str(sub_tool.get("name") or ""))
+                sub_name = _namespace_tool_name(
+                    namespace, str(sub_tool.get("name") or ""), colliding_names=colliding_names,
+                )
                 if sub_type == "function":
                     append_unique(_responses_function_tool_to_chat_tool(
                         sub_tool,
@@ -402,13 +436,21 @@ def _responses_request_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
     return tools
 
 
-def _register_custom_tool_aliases(custom_tools: dict[str, dict[str, str]], tool: dict[str, Any], *, namespace: str = "") -> None:
+def _register_custom_tool_aliases(
+    custom_tools: dict[str, dict[str, str]],
+    tool: dict[str, Any],
+    *,
+    namespace: str = "",
+    colliding_names: set[str] | None = None,
+) -> None:
     name = str(tool.get("name") or "")
     if not name:
         return
     mapped = {"name": name, "argument_field": _custom_tool_argument_field(tool)}
-    custom_tools[name] = mapped
+    if not (colliding_names and name in colliding_names):
+        custom_tools[name] = mapped
     if namespace:
+        custom_tools[f"{namespace}__{name}"] = mapped
         custom_tools[_namespace_map_key(namespace, name)] = mapped
         custom_tools[f"{namespace}-{name}"] = mapped
 
@@ -416,6 +458,7 @@ def _register_custom_tool_aliases(custom_tools: dict[str, dict[str, str]], tool:
 def responses_tool_maps(tools: list[Any] | None) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
     namespace_tools: dict[str, dict[str, str]] = {}
     custom_tools: dict[str, dict[str, str]] = {}
+    colliding_names = _colliding_namespace_tool_names(tools)
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
@@ -430,12 +473,16 @@ def responses_tool_maps(tools: list[Any] | None) -> tuple[dict[str, dict[str, st
                 if not sub_name:
                     continue
                 if sub_type == "custom":
-                    _register_custom_tool_aliases(custom_tools, sub_tool, namespace=name)
+                    _register_custom_tool_aliases(
+                        custom_tools, sub_tool, namespace=name, colliding_names=colliding_names,
+                    )
                     continue
                 if sub_type != "function":
                     continue
                 mapped = {"namespace": name, "name": sub_name}
-                namespace_tools[sub_name] = mapped
+                if sub_name not in colliding_names:
+                    namespace_tools[sub_name] = mapped
+                namespace_tools[f"{name}__{sub_name}"] = mapped
                 namespace_tools[_namespace_map_key(name, sub_name)] = mapped
                 namespace_tools[f"{name}-{sub_name}"] = mapped
         elif tool_type == "custom" and name:
@@ -504,8 +551,21 @@ def chat_completions_to_internal(body: dict[str, Any]) -> InternalRequest:
         "stop",
         "response_format",
         "user",
+        "parallel_tool_calls",
     }
     extra = {key: body[key] for key in extra_keys if key in body}
+    text_cfg = body.get("text")
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), dict) and "response_format" not in extra:
+        fmt = text_cfg["format"]
+        fmt_type = fmt.get("type")
+        if fmt_type == "json_object":
+            extra["response_format"] = {"type": "json_object"}
+        elif fmt_type == "json_schema":
+            if isinstance(fmt.get("json_schema"), dict):
+                extra["response_format"] = copy.deepcopy(fmt)
+            else:
+                schema_body = {k: copy.deepcopy(v) for k, v in fmt.items() if k != "type"}
+                extra["response_format"] = {"type": "json_schema", "json_schema": schema_body}
     extra.update(thinking_fields_from_body(body))
     tool_choice = body.get("tool_choice")
     if tool_choice is not None:
@@ -540,12 +600,21 @@ def completions_to_internal(body: dict[str, Any]) -> InternalRequest:
         "presence_penalty",
         "frequency_penalty",
         "stop",
-        "suffix",
-        "echo",
-        "logprobs",
         "user",
     }
     extra = {key: body[key] for key in extra_keys if key in body}
+    text_cfg = body.get("text")
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), dict) and "response_format" not in extra:
+        fmt = text_cfg["format"]
+        fmt_type = fmt.get("type")
+        if fmt_type == "json_object":
+            extra["response_format"] = {"type": "json_object"}
+        elif fmt_type == "json_schema":
+            if isinstance(fmt.get("json_schema"), dict):
+                extra["response_format"] = copy.deepcopy(fmt)
+            else:
+                schema_body = {k: copy.deepcopy(v) for k, v in fmt.items() if k != "type"}
+                extra["response_format"] = {"type": "json_schema", "json_schema": schema_body}
     extra.update(thinking_fields_from_body(body))
     messages = openai_messages_to_ir([{"role": "user", "content": prompt}])
     return InternalRequest(
@@ -574,8 +643,11 @@ def anthropic_messages_to_internal(body: dict[str, Any]) -> InternalRequest:
     messages = anthropic_messages_to_ir(anthropic_messages, system_prompt)
 
     tool_choice = body.get("tool_choice")
-    if isinstance(tool_choice, dict) and tool_choice.get("type") in ("auto",):
-        tool_choice = None
+    disable_parallel = False
+    if isinstance(tool_choice, dict):
+        disable_parallel = bool(tool_choice.get("disable_parallel_tool_use"))
+        if tool_choice.get("type") in ("auto",) and not disable_parallel:
+            tool_choice = None
     elif tool_choice == "auto":
         tool_choice = None
 
@@ -583,7 +655,13 @@ def anthropic_messages_to_internal(body: dict[str, Any]) -> InternalRequest:
     # OpenAI-compatible upstream. Responses-style reasoning.effort is mapped
     # onto reasoning_effort by thinking_fields_from_body().
     extra = thinking_fields_from_body(body)
-    for key in ("stop_sequences", "top_p", "top_k"):
+    if disable_parallel:
+        extra["parallel_tool_calls"] = False
+    if "stop_sequences" in body:
+        extra["stop"] = body["stop_sequences"]
+    elif "stop" in body:
+        extra["stop"] = body["stop"]
+    for key in ("top_p", "top_k"):
         if key in body:
             extra[key] = body[key]
 
@@ -633,6 +711,18 @@ def responses_to_internal(body: dict[str, Any]) -> InternalRequest:
         "parallel_tool_calls",
     }
     extra = {key: body[key] for key in extra_keys if key in body}
+    text_cfg = body.get("text")
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), dict) and "response_format" not in extra:
+        fmt = text_cfg["format"]
+        fmt_type = fmt.get("type")
+        if fmt_type == "json_object":
+            extra["response_format"] = {"type": "json_object"}
+        elif fmt_type == "json_schema":
+            if isinstance(fmt.get("json_schema"), dict):
+                extra["response_format"] = copy.deepcopy(fmt)
+            else:
+                schema_body = {k: copy.deepcopy(v) for k, v in fmt.items() if k != "type"}
+                extra["response_format"] = {"type": "json_schema", "json_schema": schema_body}
     extra.update(thinking_fields_from_body(body))
 
     if namespace_tools:

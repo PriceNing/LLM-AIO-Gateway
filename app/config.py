@@ -110,14 +110,15 @@ class ConfigManager:
         self._write_lock = threading.RLock()
 
     def load(self) -> None:
-        if self.path.exists():
-            with self.path.open("r", encoding="utf-8") as f:
-                self.config = json.load(f)
-        else:
-            self.config = default_config()
-            self.save()
-        self._fill_defaults()
-        self._loaded = True
+        with self._write_lock:
+            if self.path.exists():
+                with self.path.open("r", encoding="utf-8") as f:
+                    self.config = json.load(f)
+            else:
+                self.config = default_config()
+                self.save()
+            self._fill_defaults()
+            self._loaded = True
 
     def _fill_defaults(self) -> None:
         base = default_config()
@@ -140,6 +141,8 @@ class ConfigManager:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_name, self.path)
         except BaseException:
             try:

@@ -4,6 +4,7 @@ import traceback
 import re
 
 import anyio
+from functools import partial
 from fastapi import BackgroundTasks
 import httpx
 from fastapi import APIRouter, HTTPException, Header
@@ -18,6 +19,7 @@ from app.database import (
     get_fallback_policies, get_fallback_policy, add_fallback_policy, update_fallback_policy, delete_fallback_policy,
     get_global_stats, reset_global_stats, reset_user_stats,
     get_history_stats,
+    get_db,
     find_provider_by_model, parse_model_id,
     get_preprocessors, upsert_preprocessor, delete_preprocessor as delete_preprocessor_config,
     get_image_generators, upsert_image_generator, delete_image_generator as delete_image_generator_config,
@@ -281,7 +283,19 @@ async def reset_responses_capability(body: dict, authorization: Optional[str] = 
     if not provider_id and not model:
         raise HTTPException(status_code=400, detail="provider_id or model is required")
     if not provider_id and "/" in model:
-        provider_id = parse_model_id(model).provider_id or ""
+        candidate_pid = parse_model_id(model).provider_id or ""
+        if candidate_pid and get_provider(candidate_pid):
+            provider_id = candidate_pid
+        else:
+            with get_db() as db:
+                has_bare_model = bool(
+                    db.execute(
+                        "SELECT 1 FROM provider_models WHERE model_id = ? OR model_name = ? LIMIT 1",
+                        (model, model),
+                    ).fetchone()
+                )
+            if not has_bare_model:
+                raise HTTPException(status_code=404, detail="Provider not found")
     if provider_id and not get_provider(provider_id):
         raise HTTPException(status_code=404, detail="Provider not found")
     reset = reset_model_responses_capability(provider_id or None, model or None)
@@ -747,7 +761,7 @@ async def get_stats_history(from_ts: Optional[str] = None, to_ts: Optional[str] 
     if granularity not in ("hour", "day", "week", "month"):
         granularity = "day"
     try:
-        return get_history_stats(from_ts, to_ts, granularity)
+        return await anyio.to_thread.run_sync(partial(get_history_stats, from_ts, to_ts, granularity, max_buckets=2000))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"invalid from_ts/to_ts: {exc}") from exc
 
@@ -1146,13 +1160,16 @@ async def list_system_logs_endpoint(
     if level not in _VALID_LOG_LEVELS:
         raise HTTPException(status_code=400, detail="invalid log level")
     try:
-        data = read_log_entries(
-            selected_date,
-            channel,
-            limit=max(1, min(int(limit), 1000)),
-            offset=max(0, int(offset)),
-            level=level,
-            q=q,
+        data = await anyio.to_thread.run_sync(
+            partial(
+                read_log_entries,
+                selected_date,
+                channel,
+                limit=max(1, min(int(limit), 1000)),
+                offset=max(0, int(offset)),
+                level=level,
+                q=q,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1181,16 +1198,23 @@ async def list_request_logs_endpoint(
     if endpoint and endpoint not in _VALID_ENDPOINTS:
         raise HTTPException(status_code=400, detail="invalid endpoint")
     request_id = (request_id or "").strip() or None
-    rows = list_request_logs(
-        limit=limit,
-        offset=offset,
-        endpoint=endpoint,
-        username=username,
-        status=status,
-        request_id=request_id,
+    rows = await anyio.to_thread.run_sync(
+        partial(
+            list_request_logs,
+            limit=limit,
+            offset=offset,
+            endpoint=endpoint,
+            username=username,
+            status=status,
+            request_id=request_id,
+            include_bodies=False,
+        )
     )
-    total = count_request_logs(
-        endpoint=endpoint, username=username, status=status, request_id=request_id,
+    total = await anyio.to_thread.run_sync(
+        partial(
+            count_request_logs,
+            endpoint=endpoint, username=username, status=status, request_id=request_id,
+        )
     )
     return {"items": rows, "total": total, "limit": limit, "offset": offset}
 
@@ -1323,6 +1347,10 @@ def _import_user_api_key(username: str, entry: dict, mode: str) -> str:
         update_user_api_key(username, key, {"name": name, "allowed_models": allowed_models, "enabled": enabled})
         return "updated"
     from app.database import get_db
+    with get_db() as db:
+        owner_row = db.execute("SELECT username FROM user_api_keys WHERE key = ?", (key,)).fetchone()
+    if owner_row and owner_row["username"] != username:
+        return "skipped"
     created_at = str(entry.get("created_at") or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     stats = entry.get("stats") if isinstance(entry.get("stats"), dict) else {}
     with get_db() as db:
@@ -1549,7 +1577,10 @@ async def reload_config_endpoint(authorization: Optional[str] = Header(None)):
     cfg = get_config()
     before = dict(cfg.config.get("defaults") or {})
     before_top = {key: cfg.config.get(key) for key in settings_schema.RESTART_REQUIRED_TOP_LEVEL}
-    manager = reload_config()
+    try:
+        manager = reload_config()
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid config file: {exc}") from exc
     applied = apply_runtime_config()
     after = dict(manager.config.get("defaults") or {})
     changed = sorted(key for key in set(before) | set(after) if before.get(key) != after.get(key))
@@ -1561,6 +1592,7 @@ async def reload_config_endpoint(authorization: Optional[str] = Header(None)):
         # 顶层键不会热生效，单独报出来提醒管理员需要重启。
         "restartRequiredChangedKeys": top_changed,
         "applied": applied,
+        "failedHooks": {name: result for name, result in applied.items() if result != "applied"},
     }
 
 

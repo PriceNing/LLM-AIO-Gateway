@@ -7,6 +7,7 @@ OutputEventKind = Literal[
     "message_start",
     "text_delta",
     "reasoning_delta",
+    "redacted_thinking",
     "tool_call_start",
     "tool_call_arguments_delta",
     "tool_call_done",
@@ -36,6 +37,7 @@ class InternalOutputEvent:
     arguments_delta: str = ""
     arguments: str = ""
     reasoning_signature: str = ""
+    redacted_thinking_data: str = ""
     usage: dict[str, int] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     raw: Any = None
@@ -56,6 +58,7 @@ class InternalOutputMessage:
     text: str = ""
     reasoning: str = ""
     reasoning_signature: str = ""
+    redacted_thinking: list[str] = field(default_factory=list)
     tool_calls: list[InternalToolCallOutput] = field(default_factory=list)
     finish_reason: str = "stop"
     usage: dict[str, int] = field(default_factory=dict)
@@ -76,5 +79,9 @@ async def aclose_async_iterator(iterator) -> None:
     aclose = getattr(iterator, "aclose", None)
     if not callable(aclose):
         return
-    with suppress(Exception):
-        await aclose()
+    import anyio
+
+    with anyio.CancelScope(shield=True):
+        with anyio.move_on_after(2.0):
+            with suppress(Exception):
+                await aclose()

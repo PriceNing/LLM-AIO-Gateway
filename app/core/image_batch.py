@@ -62,7 +62,10 @@ class ImageInvocationCache:
 
             existing = self._entries.get(key)
             if existing is not None:
-                return ImageInvocationClaim(key=key, owner=False, future=existing.future)
+                if existing.future.cancelled():
+                    self._entries.pop(key, None)
+                else:
+                    return ImageInvocationClaim(key=key, owner=False, future=existing.future)
 
             completed = sorted(
                 (

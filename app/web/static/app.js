@@ -1583,6 +1583,7 @@ function userSelectHtml(id, selected) {
 function keySelectHtml(id, selected) {
     var opts = '<option value="">' + t('routing.keyPattern') + '</option>';
     var seen = {};
+    var matched = !selected;
     for (var i = 0; i < users.length; i++) {
         var keys = users[i].api_keys || [];
         for (var j = 0; j < keys.length; j++) {
@@ -1590,9 +1591,14 @@ function keySelectHtml(id, selected) {
             if (seen[k]) continue;
             seen[k] = true;
             var label = keys[j].name + ' (' + maskKey(k) + ') - ' + users[i].username;
-            var sel = k === selected ? ' selected' : '';
+            var isSel = k === selected;
+            if (isSel) matched = true;
+            var sel = isSel ? ' selected' : '';
             opts += '<option value="' + escHtml(k) + '"' + sel + '>' + escHtml(label) + '</option>';
         }
+    }
+    if (!matched && selected) {
+        opts += '<option value="' + escHtml(selected) + '" selected>' + escHtml(selected) + '</option>';
     }
     return '<select id="' + id + '" style="width:100%">' + opts + '</select>';
 }
@@ -1747,6 +1753,8 @@ function fallbackChainText(chain) {
     }).join(' <span class="arrow">&#8594;</span> ');
 }
 
+var _fallbackRowSeq = 0;
+
 function fallbackPolicyFormHtml(title, policy) {
     policy = policy || {};
     var triggers = Object.assign({ timeout: true, connection_error: true, http_429: true, http_5xx: true, http_4xx: false }, policy.triggers || {});
@@ -1773,7 +1781,7 @@ function fallbackPolicyFormHtml(title, policy) {
                 fallbackTriggerCheckbox('http_4xx', t('fallbacks.http4xx'), triggers.http_4xx) +
             '</div></div>' +
         '<div class="form-group"><label>' + t('fallbacks.chain') + '</label>' +
-            '<div id="fallbackChainRows">' + chain.map(function(target, index) { return fallbackChainRowHtml(target, index); }).join('') + '</div>' +
+            '<div id="fallbackChainRows">' + chain.map(function(target) { return fallbackChainRowHtml(target, _fallbackRowSeq++); }).join('') + '</div>' +
             '<button class="btn btn-secondary btn-sm" type="button" onclick="addFallbackTargetRow()">' + t('fallbacks.addTarget') + '</button></div>' +
         '<div class="form-actions">' +
             '<button class="btn btn-secondary" onclick="closeModal()">' + t('fallbacks.cancel') + '</button>' +
@@ -1803,7 +1811,7 @@ function populateFallbackModelDatalist(providerId) {
 
 function addFallbackTargetRow() {
     var rows = document.getElementById('fallbackChainRows');
-    var index = rows.querySelectorAll('.fallback-chain-row').length;
+    var index = _fallbackRowSeq++;
     rows.insertAdjacentHTML('beforeend', fallbackChainRowHtml({}, index));
 }
 
@@ -2480,7 +2488,7 @@ async function saveImageGeneration() {
         var type = document.getElementById('imageBackendType').value;
         var config = { backend_type: type, provider_model: type === 'existing_model' ? document.getElementById('imageProviderModel').value : '', api_base: type === 'external_model' ? document.getElementById('imageApiBase').value.trim() : (type === 'comfyui' ? document.getElementById('imageComfyBase').value.trim() : ''), api_key: type === 'external_model' ? document.getElementById('imageApiKey').value.trim() : (type === 'comfyui' ? document.getElementById('imageComfyApiKey').value.trim() : ''), model: type === 'external_model' ? document.getElementById('imageModel').value.trim() : '', timeout: parseInt(document.getElementById('imageTimeout').value) || 180, enabled: document.getElementById('imageEnabled').checked };
         var profileSelect = document.getElementById('imageParamProfile');
-        if (profileSelect && profileSelect.value) config.image_param_profile = profileSelect.value;
+        config.image_param_profile = profileSelect ? (profileSelect.value || '') : '';
         if (type === 'comfyui') {
             config.workflow = JSON.parse(document.getElementById('imageComfyWorkflow').value || '{}');
             config.workflow_mapping = collectComfyMapping();
@@ -2653,7 +2661,7 @@ function preprocessorFormHtml(title, preprocessor, submitAction) {
             '<div class="input-row">' +
             '<input type="text" id="prepModel" list="prepModelList" value="' + escHtml(preprocessor.model || '') + '" placeholder="' + t('preprocessors.modelPlaceholder') + '" style="flex:1" autocomplete="off">' +
             '<datalist id="prepModelList"></datalist>' +
-            '<button class="btn btn-secondary btn-sm" type="button" onclick="fetchPreprocessorModels()">' + t('preprocessors.fetchModels') + '</button>' +
+            '<button class="btn btn-secondary btn-sm" type="button" onclick="fetchPreprocessorModels(this)">' + t('preprocessors.fetchModels') + '</button>' +
             '</div></div>' +
         '<div class="form-group"><label>' + t('preprocessors.timeout') + '</label>' +
             '<input type="number" id="prepTimeout" value="' + (preprocessor.timeout || 120) + '" min="1" max="300"></div>' +
@@ -2669,11 +2677,12 @@ function preprocessorFormHtml(title, preprocessor, submitAction) {
             '<button class="btn btn-primary" id="prepSaveBtn">' + t('preprocessors.save') + '</button></div>';
 }
 
-async function fetchPreprocessorModels() {
+async function fetchPreprocessorModels(btn) {
     var apiBase = document.getElementById('prepApiBase').value.trim();
     var apiKey = document.getElementById('prepApiKey').value.trim();
     if (!apiBase) { toast(t('preprocessors.needApiBase'), 'error'); return; }
-    var btn = event.target; btn.disabled = true; btn.textContent = '...';
+    if (!btn && typeof event !== 'undefined') btn = event.target;
+    if (btn) { btn.disabled = true; btn.textContent = '...'; }
     try {
         var data = await api('/admin/preprocessors/fetch-models', { method: 'POST', body: JSON.stringify({ api_base: apiBase, api_key: apiKey }) });
         var models = data.models || [];
@@ -2686,7 +2695,7 @@ async function fetchPreprocessorModels() {
             toast(t('preprocessors.noModels'), 'warning');
         }
     } catch(e) { toast(t('preprocessors.fetchFail') + ': ' + e.message, 'error'); }
-    finally { btn.disabled = false; btn.textContent = t('preprocessors.fetchModels'); }
+    finally { if (btn) { btn.disabled = false; btn.textContent = t('preprocessors.fetchModels'); } }
 }
 
 async function testPreprocessor(id, btn) {
@@ -2873,6 +2882,7 @@ function _isAllZero(arr) {
 }
 
 function _buildOrupdateTrendChart(canvasId, tmData, mode, chartArr, existing) {
+    if (typeof Chart === 'undefined') return null;
     var data = mode === 'tokens' ? tmData.tokens : tmData.calls;
     var useLine = tmData.labels.length > 12;
     var datasets = [];
@@ -3135,7 +3145,7 @@ function renderHistoryStats(data) {
             window._historyTmData = null;
             window._historyTrendChart = null;
             var trendCtx = document.getElementById('historyTrendChart');
-            if (trendCtx) {
+            if (trendCtx && typeof Chart !== 'undefined') {
                 _historyCharts.push(new Chart(trendCtx, {
                     type: 'bar',
                     data: { labels: timeline.labels, datasets: [
@@ -3473,11 +3483,14 @@ function renderStats(stats, createCharts) {
     var rt = _buildRealtimePanel(stats);
     var hasData = rt.hasData;
 
-    // Today's date for default history range
+    // Today's local date for default history range
+    function _localDateStr(d) {
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
     var today = new Date();
-    var todayStr = today.toISOString().split('T')[0];
+    var todayStr = _localDateStr(today);
     var monthAgo = new Date(today.getTime() - 30 * 86400000);
-    var monthAgoStr = monthAgo.toISOString().split('T')[0];
+    var monthAgoStr = _localDateStr(monthAgo);
 
     if (createCharts) {
         _destroyCharts();
@@ -3543,7 +3556,7 @@ function renderStats(stats, createCharts) {
         if (hasData) {
             if (dist.labels && dist.labels.length > 0) {
                 var pieCtx = document.getElementById('chartPie');
-                if (pieCtx) {
+                if (pieCtx && typeof Chart !== 'undefined') {
                     _statsCharts.push(new Chart(pieCtx, {
                         type: 'doughnut',
                         data: { labels: dist.labels, datasets: [{ data: dist.counts, backgroundColor: chartColors.slice(0, dist.labels.length), borderWidth: 0 }] },
@@ -3566,7 +3579,7 @@ function renderStats(stats, createCharts) {
                     window._realtimeTmData = null;
                     window._realtimeTrendChart = null;
                     var lineCtx = document.getElementById('chartLine');
-                    if (lineCtx) {
+                    if (lineCtx && typeof Chart !== 'undefined') {
                         _statsCharts.push(new Chart(lineCtx, {
                             type: 'bar',
                             data: { labels: tl.labels, datasets: [
@@ -3583,6 +3596,10 @@ function renderStats(stats, createCharts) {
             }
         }
     } else {
+        if (hasData && !document.querySelector('#statsRealtimePanel .table-card')) {
+            renderStats(stats, true);
+            return;
+        }
         // Update mode: only update summary + realtime table + chart data in-place
         var toolbarEl = document.querySelector('#statsContent .dashboard-toolbar');
         var cardsEl = document.querySelector('#statsContent .summary-cards');
@@ -3616,9 +3633,9 @@ function renderStats(stats, createCharts) {
         if (tmData.models && tmData.models.length > 0 && window._realtimeTrendChart) {
             var currentMode = _realtimeTrendMode;
             window._realtimeTmData = tmData;
-            var chartIdx = _statsCharts.indexOf(window._realtimeTrendChart);
-            _buildOrupdateTrendChart('chartLine', tmData, currentMode, _statsCharts, window._realtimeTrendChart);
-            if (chartIdx < 0) _statsCharts.push(window._realtimeTrendChart);
+            var updatedRtChart = _buildOrupdateTrendChart('chartLine', tmData, currentMode, _statsCharts, window._realtimeTrendChart);
+            window._realtimeTrendChart = updatedRtChart;
+            if (updatedRtChart && _statsCharts.indexOf(updatedRtChart) < 0) _statsCharts.push(updatedRtChart);
         }
     }
 }
@@ -3838,6 +3855,14 @@ function renderRequestLogs(data) {
     if (!container) return;
     var items = (data && data.items) || [];
     var total = (data && data.total) || 0;
+    if (!items.length && total > 0 && _requestLogPage > 0) {
+        var maxPage = Math.max(0, Math.ceil(total / _requestLogPageSize) - 1);
+        if (_requestLogPage > maxPage) {
+            _requestLogPage = maxPage;
+            loadRequestLogs();
+            return;
+        }
+    }
     if (!items.length) {
         container.innerHTML = '<div class="empty-state"><div class="empty-icon">☰;</div><p>' + escHtml(t('logs.empty') || 'No request logs yet') + '</p></div>';
         return;
@@ -3985,9 +4010,16 @@ async function confirmClearRequestLogs() {
 /* ════════════════════════════════ System Logs ════════════════════════════════ */
 
 var _systemLogFilterTimer = null;
+var _systemLogOffset = 0;
+var _systemLogLimit = 300;
+var _systemLogFilterKey = '';
 function onSystemLogFilterInput() {
     if (_systemLogFilterTimer) clearTimeout(_systemLogFilterTimer);
     _systemLogFilterTimer = setTimeout(loadSystemLogs, 350);
+}
+function gotoSystemLogOffset(offset) {
+    _systemLogOffset = Math.max(0, offset);
+    loadSystemLogs();
 }
 
 async function loadSystemLogMeta(force) {
@@ -4044,9 +4076,14 @@ async function loadSystemLogs() {
     var channel = channelSel ? channelSel.value : 'app';
     var level = levelSel ? levelSel.value : '';
     var query = searchInput ? searchInput.value.trim() : '';
+    var filterKey = [date, channel, level, query].join('\x00');
+    if (_systemLogFilterKey !== filterKey) {
+        _systemLogOffset = 0;
+        _systemLogFilterKey = filterKey;
+    }
     container.innerHTML = '<div class="loading-spinner"><span class="spinner"></span><p>' + escHtml(t('stats.loading') || 'Loading...') + '</p></div>';
     try {
-        var params = ['limit=300'];
+        var params = ['limit=' + _systemLogLimit, 'offset=' + _systemLogOffset];
         if (date) params.push('date=' + encodeURIComponent(date));
         if (channel) params.push('channel=' + encodeURIComponent(channel));
         if (level) params.push('level=' + encodeURIComponent(level));
@@ -4064,6 +4101,11 @@ function renderSystemLogs(data) {
     if (!container) return;
     var items = (data && data.items) || [];
     var total = (data && data.total) || 0;
+    if (!items.length && total > 0 && _systemLogOffset > 0) {
+        _systemLogOffset = Math.max(0, Math.floor((total - 1) / _systemLogLimit) * _systemLogLimit);
+        loadSystemLogs();
+        return;
+    }
     var summary = '<div class="history-summary"><span class="history-stat"><strong>' + total + '</strong> ' + escHtml(t('systemLogs.total') || 'entries') + '</span>';
     summary += '<span class="history-stat mono">' + escHtml((data.channel || '') + ' / ' + (data.date || '')) + '</span></div>';
     if (!items.length) {
@@ -4085,7 +4127,19 @@ function renderSystemLogs(data) {
         html += '</div>';
     });
     html += '</div>';
-    container.innerHTML = summary + html;
+    var pagination = '';
+    if (total > _systemLogLimit || _systemLogOffset > 0) {
+        var first = _systemLogOffset + 1;
+        var last = Math.min(total, _systemLogOffset + items.length);
+        var prevOffset = Math.max(0, _systemLogOffset - _systemLogLimit);
+        var nextOffset = _systemLogOffset + _systemLogLimit;
+        pagination = '<div class="history-summary" style="gap:8px">';
+        pagination += '<button class="btn btn-secondary" ' + (_systemLogOffset <= 0 ? 'disabled' : 'onclick="gotoSystemLogOffset(' + prevOffset + ')"') + '>&laquo; ' + escHtml(t('common.prev') || 'Prev') + '</button>';
+        pagination += '<span class="history-stat">' + first + '-' + last + ' / ' + total + '</span>';
+        pagination += '<button class="btn btn-secondary" ' + (nextOffset >= total ? 'disabled' : 'onclick="gotoSystemLogOffset(' + nextOffset + ')"') + '>' + escHtml(t('common.next') || 'Next') + ' &raquo;</button>';
+        pagination += '</div>';
+    }
+    container.innerHTML = summary + html + pagination;
 }
 
 /* ════════════════════════════════ Config import/export ════════════════════════════════ */
@@ -4155,6 +4209,11 @@ async function importConfig() {
         } else {
             toast(t('config.imported') || 'Imported', 'success');
         }
+        if (typeof loadProviders === 'function') loadProviders();
+        if (typeof loadUsers === 'function') loadUsers();
+        if (typeof loadRoutingRules === 'function') loadRoutingRules();
+        if (typeof loadFallbackPolicies === 'function') loadFallbackPolicies();
+        if (typeof loadSettings === 'function') loadSettings();
     } catch (e) {
         if (resultEl) resultEl.innerHTML = '<div class="error-text">' + escHtml(e.message) + '</div>';
         toast(t('config.importFail') + ': ' + e.message, 'error');
@@ -4296,6 +4355,7 @@ Object.assign(I18N.zh, {
     'systemLogs.channel.app': '应用日志',
     'systemLogs.channel.tool_calls': '工具调用日志',
     'systemLogs.channel.request': '请求调试日志',
+    'systemLogs.channel.settings': '配置审计日志',
     'config.title': '配置导入/导出',
     'config.exportTitle': '导出配置',
     'config.exportHint': '生成提供商 / 路由规则 / 回退策略的 JSON 备份。',
@@ -4403,6 +4463,7 @@ Object.assign(I18N.en, {
     'systemLogs.channel.app': 'Application Log',
     'systemLogs.channel.tool_calls': 'Tool Call Log',
     'systemLogs.channel.request': 'Request Debug Log',
+    'systemLogs.channel.settings': 'Settings Audit Log',
     'config.title': 'Config Import/Export',
     'config.exportTitle': 'Export Config',
     'config.exportHint': 'Generate a JSON backup of providers, routing rules, and fallback policies.',

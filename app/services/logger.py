@@ -83,23 +83,49 @@ class SafeFileHandler(logging.FileHandler):
     writing the previous day's file after its handler was closed.
     """
 
-    def __init__(self, filename, *args, **kwargs):
+    def __init__(self, filename, *args, max_bytes: int = 100 * 1024 * 1024, backup_count: int = 5, **kwargs):
         initial = Path(filename).resolve()
         self._daily_root = initial.parent.parent
         self._daily_name = initial.name
+        self.max_bytes = max(0, int(max_bytes or 0))
+        self.backup_count = max(1, int(backup_count or 1))
         super().__init__(str(initial), *args, **kwargs)
 
     def _current_day(self) -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    def _rotate_size_backups(self, target: Path) -> None:
+        for idx in range(self.backup_count - 1, 0, -1):
+            src = target.with_name(f"{target.name}.{idx}")
+            dst = target.with_name(f"{target.name}.{idx + 1}")
+            if src.exists():
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        first = target.with_name(f"{target.name}.1")
+        try:
+            os.replace(target, first)
+        except OSError:
+            pass
+
     def _rollover_if_needed(self) -> None:
         target = (self._daily_root / self._current_day() / self._daily_name).resolve()
-        if Path(self.baseFilename) == target:
-            return
-        if self.stream:
-            self.stream.close()
-            self.stream = None
-        self.baseFilename = str(target)
+        if Path(self.baseFilename) != target:
+            if self.stream:
+                self.stream.close()
+                self.stream = None
+            self.baseFilename = str(target)
+        if self.max_bytes > 0 and target.exists():
+            try:
+                size = target.stat().st_size
+            except OSError:
+                size = 0
+            if size >= self.max_bytes:
+                if self.stream:
+                    self.stream.close()
+                    self.stream = None
+                self._rotate_size_backups(target)
 
     def emit(self, record: logging.LogRecord) -> None:
         self._rollover_if_needed()
@@ -131,6 +157,7 @@ class LogManager:
         self._lock = threading.Lock()
         self._handlers: dict[str, logging.FileHandler] = {}
         self._date_str = ""
+        self._configured_log_dir = ""
         self._log_dir = "logs"
         self._retention_days = 30
         self._enabled = True
@@ -190,21 +217,21 @@ class LogManager:
         with self._lock:
             self._ensure_handlers()
             handler = self._handlers.get(channel_key, self._handlers.get("app"))
-        if handler and handler not in logger.handlers:
-            # Remove previous FileHandlers because configure() may have created new handlers,
-            # while old handlers may still be attached to loggers, causing duplicate output.
-            for h in list(logger.handlers):
-                if isinstance(h, logging.FileHandler):
-                    logger.removeHandler(h)
-                    h.close()
-            logger.addHandler(handler)
+            if handler and handler not in logger.handlers:
+                # Remove previous FileHandlers because configure() may have created new handlers,
+                # while old handlers may still be attached to loggers, causing duplicate output.
+                for h in list(logger.handlers):
+                    if isinstance(h, logging.FileHandler):
+                        logger.removeHandler(h)
+                        h.close()
+                logger.addHandler(handler)
 
-        if self._console:
-            if not any(isinstance(h, logging.StreamHandler) and h.stream == sys.stderr
-                       for h in logger.handlers):
-                ch = logging.StreamHandler(sys.stderr)
-                ch.setFormatter(JsonFormatter())
-                logger.addHandler(ch)
+            if self._console:
+                if not any(isinstance(h, logging.StreamHandler) and h.stream == sys.stderr
+                           for h in logger.handlers):
+                    ch = logging.StreamHandler(sys.stderr)
+                    ch.setFormatter(JsonFormatter())
+                    logger.addHandler(ch)
 
         return logger
 
@@ -213,7 +240,7 @@ class LogManager:
 
     def _ensure_handlers(self) -> None:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if today == self._date_str:
+        if today == self._date_str and self._configured_log_dir == str(self._log_dir) and self._handlers:
             return
 
         for h in self._handlers.values():
@@ -231,6 +258,7 @@ class LogManager:
             self._handlers[channel] = handler
 
         self._date_str = today
+        self._configured_log_dir = str(self._log_dir)
 
     def _cleanup_old_logs(self) -> None:
         import shutil
@@ -263,8 +291,6 @@ class LogManager:
 
     def _capture_litellm_logs(self) -> None:
         """Route liteLLM's own log output into our app.log channel."""
-        if self._litellm_captured:
-            return
         try:
             handler = self._handlers.get("app")
             if not handler:
@@ -273,6 +299,9 @@ class LogManager:
                 litellm_logger = logging.getLogger(logger_name)
                 litellm_logger.setLevel(self._level)
                 if handler not in litellm_logger.handlers:
+                    for h in list(litellm_logger.handlers):
+                        if isinstance(h, SafeFileHandler):
+                            litellm_logger.removeHandler(h)
                     litellm_logger.addHandler(handler)
         except Exception:
             pass  # liteLLM logger capture is best-effort

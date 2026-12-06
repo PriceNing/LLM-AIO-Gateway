@@ -4,6 +4,7 @@ import litellm
 from litellm import completion
 from typing import Optional, Any
 from pydantic import Field
+from pydantic.fields import FieldInfo
 from litellm.types.utils import ModelResponse, Message, Delta
 from app.database import get_providers, get_provider, find_provider_by_model
 from app.services.logger import get_logger
@@ -22,7 +23,8 @@ _PATCH_STATE = {"fields": False, "converter": False}
 try:
     for _model in (Message, Delta):
         if "reasoning_content" not in _model.model_fields:
-            _model.model_fields["reasoning_content"] = Field(default=None)
+            _model.model_fields["reasoning_content"] = FieldInfo(annotation=Optional[Any], default=None)
+            _model.__annotations__["reasoning_content"] = Optional[Any]
             _model.model_rebuild(force=True)
     _PATCH_STATE["fields"] = all("reasoning_content" in m.model_fields for m in (Message, Delta))
 except Exception:
@@ -68,8 +70,30 @@ try:
         return result
 
     _litellm_utils.convert_to_model_response_object = _patched_convert
+    import litellm.main as _litellm_main
+
+    if hasattr(_litellm_main, "convert_to_model_response_object"):
+        _litellm_main.convert_to_model_response_object = _patched_convert
+    _probe_resp = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "x", "reasoning_content": "r"}}],
+        usage={
+            "prompt_tokens": 2,
+            "completion_tokens": 1,
+            "total_tokens": 3,
+            "prompt_tokens_details": {"cached_tokens": 1},
+        },
+    )
+    _probe_rc = getattr(_probe_resp.choices[0].message, "reasoning_content", None) == "r"
+    _probe_details = getattr(_probe_resp.usage, "prompt_tokens_details", None)
+    _probe_cache = (
+        _probe_details.get("cached_tokens")
+        if isinstance(_probe_details, dict)
+        else getattr(_probe_details, "cached_tokens", None)
+    ) == 1
     _PATCH_STATE["converter"] = (
         getattr(_litellm_utils, "convert_to_model_response_object", None) is _patched_convert
+        and _probe_rc
+        and _probe_cache
     )
 except Exception:
     logging.getLogger("llmgw.app").warning(

@@ -339,7 +339,7 @@ Main code boundaries:
 pytest tests/ -q
 ```
 
-Expected current result: `1260 passed`.
+Expected current result: `1297 passed`.
 
 The client-error-mapping baseline (diff-corpus coherence / required path assertions / hardcoded-status whitelist / doc count consistency) is enforced by:
 

@@ -181,7 +181,9 @@ async def native_capability_for_request(provider: dict | None, model: str, has_t
         status = capability.get("responses_status")
         if status == "supported":
             # Legacy optimistic supported rows are revalidated once.
-            return capability.get("responses_error") == RESPONSES_CAPABILITY_PROBE_MARKER
+            if capability.get("responses_error") == RESPONSES_CAPABILITY_PROBE_MARKER:
+                return True
+            return await probe_model_responses_capability(provider, model)
         if status == "unsupported":
             return False
         if status == "unknown":

@@ -127,11 +127,12 @@ async def stream_native_response(provider: dict, internal):
     timeout = _request_timeout(provider)
     target = await pinned_request(responses_url(provider.get("api_base", "")))
     request_kwargs = {"extensions": target.extensions} if target.extensions else {}
+    headers = {"Accept-Encoding": "identity", **responses_headers(provider), **target.headers}
     async with shared_client(provider.get("api_base", ""), timeout) as client:
-        async with client.stream("POST", target.url, headers={**responses_headers(provider), **target.headers}, json=native_responses_body(internal, stream=True), **request_kwargs) as response:
+        async with client.stream("POST", target.url, headers=headers, json=native_responses_body(internal, stream=True), **request_kwargs) as response:
             await _raise_for_status_with_body(response)
-            async for chunk in response.aiter_raw():
-                # Preserve the upstream event framing byte-for-byte.
+            async for chunk in response.aiter_bytes():
+                # Preserve the upstream event framing byte-for-byte after Content-Encoding decoding.
                 yield chunk
 
 

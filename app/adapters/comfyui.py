@@ -281,8 +281,10 @@ def _headers(config: dict[str, Any]) -> dict[str, str]:
     headers: dict[str, str] = {}
     if config.get("api_key"):
         headers["Authorization"] = f"Bearer {config['api_key']}"
-    if isinstance(config.get("extra_headers"), dict):
-        headers.update({str(k): str(v) for k, v in config["extra_headers"].items()})
+    for field in ("upstream_headers", "extra_headers"):
+        extra = config.get(field)
+        if isinstance(extra, dict):
+            headers.update({str(k): str(v) for k, v in extra.items() if k and v is not None})
     return headers
 
 

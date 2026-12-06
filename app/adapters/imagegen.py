@@ -76,9 +76,10 @@ def _headers(config: dict) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     if config.get("api_key"):
         headers["Authorization"] = f"Bearer {config['api_key']}"
-    extra = config.get("extra_headers") or {}
-    if isinstance(extra, dict):
-        headers.update({str(k): str(v) for k, v in extra.items()})
+    for field in ("upstream_headers", "extra_headers"):
+        extra = config.get(field) or {}
+        if isinstance(extra, dict):
+            headers.update({str(k): str(v) for k, v in extra.items() if k and v is not None})
     return headers
 
 

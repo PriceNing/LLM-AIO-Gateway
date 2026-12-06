@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
     # 未来可能的多轮启停）若沿用上一轮的 True，后续请求的 CancelledError
     # 会被永久归因为"服务端停机取消"（bug-2026-10-05 R-6）。
     set_shutting_down(False)
-    from app.database import init_db, run_storage_maintenance, close_thread_connection
+    from app.database import init_db, run_storage_maintenance, close_all_thread_connections
     cfg = load_config()
     db_path = cfg.config.get("database", "data.db")
     init_db(db_path)
@@ -128,6 +128,11 @@ async def lifespan(app: FastAPI):
             except Exception as exc:
                 logger.warning("[storage.maintenance] log cleanup failed: %s", exc)
             try:
+                from app.core.image_results import cleanup_image_results
+                await asyncio.to_thread(cleanup_image_results)
+            except Exception as exc:
+                logger.warning("[storage.maintenance] image cleanup failed: %s", exc)
+            try:
                 # 在线模型能力注册表：超过 TTL 才拉取（默认 7 天），
                 # 失败不影响既有缓存，离线部署可在 config 中关闭。
                 from app.services.model_registry import refresh_registry_if_stale
@@ -153,8 +158,8 @@ async def lifespan(app: FastAPI):
         from app.services.http_pool import aclose_shared_clients
         await aclose_shared_clients()
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(close_thread_connection)
-        close_thread_connection()
+            await asyncio.to_thread(close_all_thread_connections)
+        close_all_thread_connections()
 
 
 app = FastAPI(title="LLM AIO Gateway", version=__version__, lifespan=lifespan)
@@ -180,6 +185,11 @@ app.include_router(proxy.router, prefix="/v1", tags=["proxy"])
 # {baseURL}/chat/completions via JS URL semantics, which drops the base path.
 app.include_router(proxy.router, prefix="", tags=["proxy-root"])
 
+@app.get("/health")
+async def health():
+    return {"status": "ok", "version": __version__}
+
+
 app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
 
 if __name__ == "__main__":
@@ -190,4 +200,5 @@ if __name__ == "__main__":
         host=cfg.config.get("host", "0.0.0.0"),
         port=int(cfg.config.get("port", 8000)),
         reload=bool(cfg.config.get("reload", False)),
+        timeout_graceful_shutdown=20,
     )

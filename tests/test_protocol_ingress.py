@@ -629,7 +629,7 @@ def test_ir_preserves_responses_images_and_reasoning_content():
     assert openai_messages[2]["reasoning_content"] == "hidden"
 
 
-def test_ir_preserves_external_image_url_for_anthropic_as_text_placeholder():
+def test_ir_preserves_external_image_url_for_anthropic_native_url_source():
     req = chat_completions_to_internal({
         "model": "claude-test",
         "messages": [{"role": "user", "content": [
@@ -639,7 +639,10 @@ def test_ir_preserves_external_image_url_for_anthropic_as_text_placeholder():
     })
 
     anthropic_messages, _ = ir_to_anthropic_messages(req.messages)
-    assert anthropic_messages[0]["content"][1] == {"type": "text", "text": "[image URL: https://example.com/a.png]"}
+    assert anthropic_messages[0]["content"][1] == {
+        "type": "image",
+        "source": {"type": "url", "url": "https://example.com/a.png"},
+    }
 
 
 def test_ir_projects_openai_image_content_in_original_order():

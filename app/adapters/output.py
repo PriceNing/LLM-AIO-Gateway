@@ -11,19 +11,45 @@ _app_log = get_logger("app")
 _tool_log = get_logger("tool_calls")
 
 
+def _detail_count(details, key: str) -> int:
+    if not details:
+        return 0
+    if isinstance(details, dict):
+        return int(details.get(key, 0) or 0)
+    return int(getattr(details, key, 0) or 0)
+
+
 def usage_dict(response) -> dict:
     usage = getattr(response, "usage", None)
     if not usage:
         return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     if isinstance(usage, dict):
-        return usage
-    return {
+        result = dict(usage)
+        hit = int(result.get("prompt_cache_hit_tokens", 0) or 0)
+        if not hit:
+            hit = _detail_count(result.get("prompt_tokens_details"), "cached_tokens")
+            if hit:
+                result["prompt_cache_hit_tokens"] = hit
+        reasoning_tokens = int(result.get("reasoning_tokens", 0) or 0) or _detail_count(
+            result.get("completion_tokens_details"), "reasoning_tokens"
+        )
+        if reasoning_tokens:
+            result["reasoning_tokens"] = reasoning_tokens
+        return result
+    hit = int(getattr(usage, "prompt_cache_hit_tokens", 0) or 0) or _detail_count(
+        getattr(usage, "prompt_tokens_details", None), "cached_tokens"
+    )
+    out = {
         "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
         "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
         "total_tokens": getattr(usage, "total_tokens", 0) or 0,
-        "prompt_cache_hit_tokens": getattr(usage, "prompt_cache_hit_tokens", 0) or 0,
+        "prompt_cache_hit_tokens": hit,
         "prompt_cache_miss_tokens": getattr(usage, "prompt_cache_miss_tokens", 0) or 0,
     }
+    reasoning_tokens = _detail_count(getattr(usage, "completion_tokens_details", None), "reasoning_tokens")
+    if reasoning_tokens:
+        out["reasoning_tokens"] = reasoning_tokens
+    return out
 
 
 def response_to_internal_output(response) -> InternalOutputMessage:

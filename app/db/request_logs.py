@@ -14,6 +14,12 @@ def migrate(conn):
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_reqlog_request_id ON request_logs(request_id)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reqlog_username_id ON request_logs(username, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reqlog_status_id ON request_logs(status, id)"
+    )
     return None
 
 
@@ -137,6 +143,18 @@ def update_request_log(
         return cursor.rowcount > 0
 
 
+def _prefix_range(prefix: str) -> tuple[str, str]:
+    clean = str(prefix or "").strip()
+    upper = clean[:-1] + chr(ord(clean[-1]) + 1)
+    return clean, upper
+
+
+_SUMMARY_COLUMNS = (
+    "id, timestamp, endpoint, username, api_key, requested_model, "
+    "model, provider, status, stream, tokens, details, error, request_id"
+)
+
+
 def list_request_logs(
     get_db,
     *,
@@ -146,6 +164,7 @@ def list_request_logs(
     username=None,
     status=None,
     request_id=None,
+    include_bodies: bool = True,
 ):
     where = []
     params = []
@@ -158,13 +177,15 @@ def list_request_logs(
     if status:
         where.append("status = ?")
         params.append(status)
-    if request_id:
-        # 前缀匹配：客户端报错里只带了 12 位 id，粘贴时常常多一段空格或被截短。
-        where.append("request_id LIKE ?")
-        params.append(f"{str(request_id).strip()}%")
+    if request_id and str(request_id).strip():
+        # 前缀范围查询走 idx_reqlog_request_id，避免 LIKE 通配无法命中前缀边界之外的情况。
+        low, high = _prefix_range(request_id)
+        where.append("request_id >= ? AND request_id < ?")
+        params.extend([low, high])
     where_clause = (" WHERE " + " AND ".join(where)) if where else ""
+    columns = "*" if include_bodies else _SUMMARY_COLUMNS
     sql = (
-        "SELECT * FROM request_logs"
+        f"SELECT {columns} FROM request_logs"
         + where_clause
         + " ORDER BY id DESC LIMIT ? OFFSET ?"
     )
@@ -193,9 +214,10 @@ def count_request_logs(
     if status:
         where.append("status = ?")
         params.append(status)
-    if request_id:
-        where.append("request_id LIKE ?")
-        params.append(f"{str(request_id).strip()}%")
+    if request_id and str(request_id).strip():
+        low, high = _prefix_range(request_id)
+        where.append("request_id >= ? AND request_id < ?")
+        params.extend([low, high])
     where_clause = (" WHERE " + " AND ".join(where)) if where else ""
     with get_db() as db:
         row = db.execute(

@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 
 from app.services.logger import get_logger
@@ -92,27 +93,39 @@ async def acquire(base_url: str, timeout: float) -> tuple[httpx.AsyncClient, str
         entry.in_use += 1
         entry.last_used = now
         victims = _evict_locked(now, _MAX_CLIENTS)
-    for client in victims:
-        await _safe_aclose(client)
+    closed = 0
+    try:
+        for client in victims:
+            await _safe_aclose(client)
+            closed += 1
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            with anyio.move_on_after(2.0):
+                for remaining in victims[closed:]:
+                    await _safe_aclose(remaining)
+            await release(key)
+        raise
     return entry.client, key
 
 
 async def release(key: str) -> None:
     """归还引用；条目归零后从池中摘除则立即关闭。"""
-    async with _lock:
-        entry = _entries.get(key)
-        if entry is None:
-            return
-        entry.in_use = max(0, entry.in_use - 1)
-        entry.last_used = time.monotonic()
-        # 超过硬上限且已空闲：直接摘除，避免池无界滞留。
-        if len(_entries) > _MAX_CLIENTS and not entry.in_use:
-            _entries.pop(key, None)
-            victim = entry.client
-        else:
-            victim = None
-    if victim is not None:
-        await _safe_aclose(victim)
+    with anyio.CancelScope(shield=True):
+        async with _lock:
+            entry = _entries.get(key)
+            if entry is None:
+                return
+            entry.in_use = max(0, entry.in_use - 1)
+            entry.last_used = time.monotonic()
+            # 超过硬上限且已空闲：直接摘除，避免池无界滞留。
+            if len(_entries) > _MAX_CLIENTS and not entry.in_use:
+                _entries.pop(key, None)
+                victim = entry.client
+            else:
+                victim = None
+        if victim is not None:
+            with anyio.move_on_after(2.0):
+                await _safe_aclose(victim)
 
 
 @asynccontextmanager

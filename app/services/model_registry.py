@@ -18,6 +18,7 @@ import asyncio
 import json
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from typing import Any
 
@@ -32,6 +33,8 @@ DEFAULT_REGISTRY_URL = "https://openrouter.ai/api/v1/models"
 
 # 内存缓存：避免每次 /v1/models 都读 DB 并解析 JSON。
 _mem_lock = threading.Lock()
+_fetch_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_cache_generation = 0
 _mem_cache: dict[str, Any] = {
     "map": None, "count": 0, "fetched_at": "", "url": "", "loaded_at": 0.0,
     # 失败退避：拉取失败后在窗口内不再重试，避免离线部署每 60s 打外网刷日志。
@@ -167,28 +170,23 @@ async def _get_with_guard(client: httpx.AsyncClient, url: str) -> bytes:
     raise ValueError("registry URL exceeded the redirect limit")
 
 
-async def fetch_and_store_registry(url: str | None = None, *, timeout: float = 20.0) -> dict:
-    """拉取在线注册表并持久化。返回 {status, models, fetched_at} 或 {status: "error", ...}。"""
-    from app.database import save_model_registry
+def _fetch_lock_for_loop() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _mem_lock:
+        lock = _fetch_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _fetch_locks[loop] = lock
+        return lock
 
-    url = (url or _registry_url()).strip()
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            body = await _get_with_guard(client, url)
-        payload = json.loads(body)
-    except Exception as exc:
-        message = str(exc)[:300]
-        _record_attempt_error(message)
-        _app_log.warning("[model_registry] fetch failed url=%s error=%s", url, message[:200])
-        return {"status": "error", "error": message, "url": url}
 
-    # 复用 discovery 的上游元数据提取（OpenRouter 字段口径一致）
+def _parse_registry_payload(body: bytes) -> tuple[list[dict] | None, str]:
     from app.services.discovery import upstream_capabilities
 
+    payload = json.loads(body)
     raw_models = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(raw_models, list) or not raw_models:
-        _record_attempt_error("registry payload has no model list")
-        return {"status": "error", "error": "registry payload has no model list", "url": url}
+        return None, "registry payload has no model list"
 
     entries = []
     for item in raw_models:
@@ -200,28 +198,55 @@ async def fetch_and_store_registry(url: str | None = None, *, timeout: float = 2
         caps = upstream_capabilities(item)
         if caps:
             entries.append({"id": model_id, "capabilities": caps})
-
     if not entries:
-        _record_attempt_error("registry payload contained no capability metadata")
-        return {"status": "error", "error": "registry payload contained no capability metadata", "url": url}
+        return None, "registry payload contained no capability metadata"
+    return entries, ""
 
-    fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    await asyncio.to_thread(save_model_registry, url, entries, fetched_at)
-    with _mem_lock:
-        _mem_cache.update({
-            "map": _build_lookup_map(entries), "count": len(entries),
-            "fetched_at": fetched_at, "url": url, "loaded_at": time.monotonic(),
-            "last_attempt_at": time.monotonic(), "last_error": "",
-        })
-    _app_log.info("[model_registry] refreshed url=%s models=%d", url, len(entries))
-    return {"status": "ok", "models": len(entries), "fetched_at": fetched_at, "url": url}
+
+async def fetch_and_store_registry(url: str | None = None, *, timeout: float = 20.0) -> dict:
+    """拉取在线注册表并持久化。返回 {status, models, fetched_at} 或 {status: "error", ...}。"""
+    from app.database import save_model_registry
+
+    url = (url or _registry_url()).strip()
+    async with _fetch_lock_for_loop():
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                body = await _get_with_guard(client, url)
+            entries, err_reason = await asyncio.to_thread(_parse_registry_payload, body)
+        except Exception as exc:
+            message = str(exc)[:300]
+            _record_attempt_error(message)
+            _app_log.warning("[model_registry] fetch failed url=%s error=%s", url, message[:200])
+            return {"status": "error", "error": message, "url": url}
+
+        if not entries:
+            _record_attempt_error(err_reason)
+            return {"status": "error", "error": err_reason, "url": url}
+
+        fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        await asyncio.to_thread(save_model_registry, url, entries, fetched_at)
+        lookup_map = await asyncio.to_thread(_build_lookup_map, entries)
+        global _cache_generation
+        with _mem_lock:
+            _cache_generation += 1
+            _mem_cache.update({
+                "map": lookup_map, "count": len(entries),
+                "fetched_at": fetched_at, "url": url, "loaded_at": time.monotonic(),
+                "last_attempt_at": time.monotonic(), "last_error": "",
+            })
+        _app_log.info("[model_registry] refreshed url=%s models=%d", url, len(entries))
+        return {"status": "ok", "models": len(entries), "fetched_at": fetched_at, "url": url}
 
 
 def _load_from_db() -> None:
     from app.database import load_model_registry
 
+    with _mem_lock:
+        gen = _cache_generation
     record = load_model_registry()
     with _mem_lock:
+        if _cache_generation != gen:
+            return
         if record and record.get("entries"):
             _mem_cache.update({
                 "map": _build_lookup_map(record["entries"]),

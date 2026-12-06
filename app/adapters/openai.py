@@ -83,6 +83,8 @@ def chat_kwargs_from_internal(internal: InternalRequest) -> dict[str, Any]:
     # 请求未发出即失败（bug-2026-10-05 H-2）。egress 仍从 internal.extra 读它们。
     for key in [k for k in kwargs if str(k).startswith("responses_")]:
         kwargs.pop(key, None)
+    for key in ("top_k", "stop_sequences", "anthropic_thinking"):
+        kwargs.pop(key, None)
     reasoning_params = _OPENAI_COMPAT_REASONING_PARAMS.intersection(kwargs)
     if reasoning_params:
         allowed = list(kwargs.get("allowed_openai_params") or [])

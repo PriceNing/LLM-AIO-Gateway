@@ -128,12 +128,6 @@ def fix_tool_args(request: InternalRequest) -> int:
                     except json.JSONDecodeError:
                         part.arguments = None
                     fixed += 1
-            elif isinstance(part.arguments, dict):
-                repaired_args, changed = _replace_undefined_values(part.arguments)
-                if changed:
-                    part.arguments = repaired_args
-                    part.raw_arguments = json.dumps(repaired_args, ensure_ascii=False)
-                    fixed += 1
             if isinstance(part.raw_arguments, str):
                 coerced = coerce_tool_arguments_json(part.raw_arguments)
                 if coerced != part.raw_arguments:
@@ -255,27 +249,6 @@ def sanitize_tool_history(messages: list[InternalMessage]) -> int:
     if removed:
         messages[:] = cleaned
     return removed
-
-
-def _replace_undefined_values(value):
-    if value == "undefined":
-        return "", True
-    if isinstance(value, dict):
-        changed = False
-        out = {}
-        for key, item in value.items():
-            out[key], item_changed = _replace_undefined_values(item)
-            changed = changed or item_changed
-        return out, changed
-    if isinstance(value, list):
-        changed = False
-        out = []
-        for item in value:
-            replaced, item_changed = _replace_undefined_values(item)
-            out.append(replaced)
-            changed = changed or item_changed
-        return out, changed
-    return value, False
 
 
 def inject_reasoning_content(
@@ -449,6 +422,13 @@ def apply_fallback_policy(provider_id: str, model: str, trigger: str = "") -> Fa
             )
             continue
         chain = _route_targets(policy.get("chain"))
+        if not chain:
+            _app_log.debug(
+                "[fallback] skipping policy_id=%s policy='%s' because chain is empty",
+                policy.get("id", ""),
+                policy.get("name", ""),
+            )
+            continue
         try:
             attempt_timeout = int(policy.get("attempt_timeout") or 60)
         except (TypeError, ValueError):

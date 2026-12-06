@@ -91,7 +91,8 @@ def test_classify_http_5xx():
 def test_classify_http_4xx():
     assert classify_upstream_error(HTTPException(status_code=400)) == "http_4xx"
     assert classify_upstream_error(HTTPException(status_code=404)) == "http_4xx"
-    assert classify_upstream_error(HTTPException(status_code=408)) == "http_4xx"
+    assert classify_upstream_error(HTTPException(status_code=422)) == "http_4xx"
+    assert classify_upstream_error(HTTPException(status_code=408)) == "timeout"
 
 
 def test_classify_http_unknown_status():

@@ -15,7 +15,7 @@ from app.adapters.anthropic import (
     provider_retry_backoff,
     provider_retry_count,
 )
-from app.core.output import InternalOutputEvent
+from app.core.output import InternalOutputEvent, aclose_async_iterator
 from app.core.text import client_status_for_upstream_error, error_detail_for_log, friendly_error_msg
 from app.services.logger import get_logger
 from app.services.http_pool import shared_client
@@ -43,7 +43,7 @@ async def _iter_anthropic_sse_events(lines):
                 if data_lines:
                     yield event_name, "\n".join(data_lines)
                     data_lines = []
-                    event_name = ""
+                event_name = ""
                 continue
             if line.startswith(":"):
                 continue  # SSE 注释行
@@ -143,20 +143,22 @@ async def iter_anthropic_output_events(
                 # 只要已向下游 yield 过任何事件，就绝不允许重试：重新请求会把已输出
                 # 的文本/工具参数再发一遍，造成客户端内容重复。重试仅限首字节前失败。
                 emitted = False
+                inner = _iter_anthropic_stream_once(
+                    client=client,
+                    provider_info=provider_info,
+                    req_body=req_body,
+                    provider_id=provider_id,
+                    model=model,
+                    block_states=block_states,
+                )
                 try:
-                    async for event in _iter_anthropic_stream_once(
-                        client=client,
-                        provider_info=provider_info,
-                        req_body=req_body,
-                        provider_id=provider_id,
-                        model=model,
-                        block_states=block_states,
-                    ):
+                    async for event in inner:
                         if event.kind == "usage" and event.usage:
                             input_tokens = _usage_value(event.usage, input_tokens, "input_tokens", "prompt_tokens")
                             output_tokens = _usage_value(event.usage, output_tokens, "output_tokens", "completion_tokens")
                             cache_hit_tokens = _usage_value(event.usage, cache_hit_tokens, "prompt_cache_hit_tokens")
                             cache_miss_tokens = _usage_value(event.usage, cache_miss_tokens, "prompt_cache_miss_tokens")
+                            continue
                         if event.kind == "message_done":
                             finish_reason = event.finish_reason or finish_reason
                             continue
@@ -164,7 +166,8 @@ async def iter_anthropic_output_events(
                         yield event
                     break
                 except HTTPException as exc:
-                    status_code = getattr(exc, "status_code", 0)
+                    orig_status = getattr(exc, "upstream_status_code", None)
+                    status_code = orig_status if isinstance(orig_status, int) else getattr(exc, "status_code", 0)
                     if not emitted and attempt < retries and _is_retryable_status(status_code):
                         block_states.clear()
                         await asyncio.sleep(backoff * (2 ** attempt))
@@ -176,6 +179,8 @@ async def iter_anthropic_output_events(
                         await asyncio.sleep(backoff * (2 ** attempt))
                         continue
                     raise
+                finally:
+                    await aclose_async_iterator(inner)
     except HTTPException:
         raise
     except (httpx.TimeoutException, TimeoutError, httpx.TransportError):
@@ -193,16 +198,22 @@ async def iter_anthropic_output_events(
         output_tokens,
         max(0, len(block_states) - 1),
     )
+    normalized_input = input_tokens + cache_hit_tokens + cache_miss_tokens
     final_usage = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
+        "total_tokens": normalized_input + output_tokens,
     }
     # 与 OpenAI 路径保持同名字段；为零时不携带，避免破坏对 usage 的精确断言。
+    if cache_hit_tokens or cache_miss_tokens:
+        final_usage["prompt_tokens"] = normalized_input
+        final_usage["completion_tokens"] = output_tokens
     if cache_hit_tokens:
         final_usage["prompt_cache_hit_tokens"] = cache_hit_tokens
+        final_usage["cache_read_input_tokens"] = cache_hit_tokens
     if cache_miss_tokens:
         final_usage["prompt_cache_miss_tokens"] = cache_miss_tokens
+        final_usage["cache_creation_input_tokens"] = cache_miss_tokens
     yield InternalOutputEvent(kind="usage", usage=final_usage)
     yield InternalOutputEvent(kind="message_done", finish_reason=finish_reason)
 
@@ -277,6 +288,16 @@ async def _iter_anthropic_stream_once(
                 cache_read = _usage_value(usage, cache_read, "cache_read_input_tokens")
                 _app_log.debug("[anthropic_stream_adapter] message_start input_tokens=%d", input_tokens)
                 yield InternalOutputEvent(kind="message_start", role="assistant", raw=data)
+                start_usage = {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                }
+                if cache_read:
+                    start_usage["prompt_cache_hit_tokens"] = cache_read
+                if cache_creation:
+                    start_usage["prompt_cache_miss_tokens"] = cache_creation
+                yield InternalOutputEvent(kind="usage", usage=start_usage, raw=data)
             elif event_type == "content_block_start":
                 block_index = int(data.get("index", 0))
                 block = data.get("content_block", {}) or {}
@@ -286,10 +307,19 @@ async def _iter_anthropic_stream_once(
                     "id": block.get("id", ""),
                     "name": block.get("name", ""),
                     "arguments": "",
+                    "initial_input": block.get("input"),
                     "signature": block.get("signature", "") or "",
                 }
                 _app_log.debug("[anthropic_stream_adapter] block_start index=%d type=%s", block_index, block_type)
-                if block_type == "tool_use":
+                if block_type == "redacted_thinking":
+                    redacted_data = block.get("data")
+                    if redacted_data:
+                        yield InternalOutputEvent(
+                            kind="redacted_thinking",
+                            redacted_thinking_data=str(redacted_data),
+                            raw=data,
+                        )
+                elif block_type == "tool_use":
                     tool_id = block.get("id", "") or f"toolu_{block_index}"
                     call_id = tool_id if str(tool_id).startswith("call_") else f"call_{tool_id}"
                     _tool_log.debug(
@@ -340,10 +370,17 @@ async def _iter_anthropic_stream_once(
                             raw=data,
                         )
                 elif delta_type in ("thinking_delta", "redacted_thinking_delta"):
-                    thinking = delta.get("thinking", "") or delta.get("text", "")
-                    if thinking:
-                        _app_log.debug("[anthropic_stream_adapter] reasoning_delta index=%d chars=%d", block_index, len(thinking))
-                        yield InternalOutputEvent(kind="reasoning_delta", reasoning=thinking, raw=data)
+                    if delta_type == "redacted_thinking_delta" and delta.get("data"):
+                        yield InternalOutputEvent(
+                            kind="redacted_thinking",
+                            redacted_thinking_data=str(delta["data"]),
+                            raw=data,
+                        )
+                    else:
+                        thinking = delta.get("thinking", "") or delta.get("text", "")
+                        if thinking:
+                            _app_log.debug("[anthropic_stream_adapter] reasoning_delta index=%d chars=%d", block_index, len(thinking))
+                            yield InternalOutputEvent(kind="reasoning_delta", reasoning=thinking, raw=data)
                 elif delta_type == "signature_delta":
                     signature = delta.get("signature", "") or ""
                     if signature:
@@ -359,6 +396,20 @@ async def _iter_anthropic_stream_once(
                 if state.get("type") == "tool_use":
                     tool_id = state.get("id") or f"toolu_{block_index}"
                     call_id = tool_id if str(tool_id).startswith("call_") else f"call_{tool_id}"
+                    if not state.get("arguments"):
+                        initial_input = state.get("initial_input")
+                        args_json = json.dumps(initial_input or {}, ensure_ascii=False)
+                        state["arguments"] = args_json
+                        yield InternalOutputEvent(
+                            kind="tool_call_arguments_delta",
+                            tool_index=_tool_slot(block_states, block_index),
+                            tool_call_id=tool_id,
+                            call_id=call_id,
+                            name=state.get("name", ""),
+                            arguments_delta=args_json,
+                            arguments=args_json,
+                            raw=data,
+                        )
                     _tool_log.debug(
                         "[anthropic_stream_adapter] tool_done index=%d id=%s name=%s args_chars=%d",
                         block_index,

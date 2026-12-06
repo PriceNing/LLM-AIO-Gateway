@@ -33,24 +33,29 @@ def _text_from_parts(parts: list[InternalPart]) -> str:
 
 def _append_anthropic_image_content(content: list[dict[str, Any]], part: InternalPart) -> None:
     source = part.source
+    url = source.get("url") or ""
+    block: dict[str, Any] | None = None
     if source.get("kind") == "base64":
-        content.append({
+        block = {
             "type": "image",
             "source": {
                 "type": "base64",
                 "media_type": source.get("media_type") or "image/png",
                 "data": source.get("data", ""),
             },
-        })
-    elif source.get("url", "").startswith("data:"):
-        url = source.get("url", "")
+        }
+    elif url.startswith("data:"):
         media = url.split(";")[0].replace("data:", "")
         data = url.split(",", 1)[1] if "," in url else ""
-        content.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
-    elif source.get("url"):
-        content.append({"type": "text", "text": f"[image URL: {source.get('url')}]"})
+        block = {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}
+    elif url:
+        block = {"type": "image", "source": {"type": "url", "url": url}}
     elif source.get("file_id"):
-        content.append({"type": "text", "text": f"[image file_id: {source.get('file_id')}]"})
+        block = {"type": "image", "source": {"type": "file", "file_id": source.get("file_id")}}
+    if block is not None:
+        if part.extensions.get("cache_control"):
+            block["cache_control"] = part.extensions["cache_control"]
+        content.append(block)
 
 
 def _anthropic_tool_result_content(parts: list[InternalPart]) -> Any:
@@ -94,10 +99,27 @@ def _parts_to_openai_content(parts: list[InternalPart]) -> Any:
                 # Anthropic file 源无法投影为 OpenAI 图片块，留痕而不是静默丢弃。
                 content.append({"type": "text", "text": f"[image file_id: {source.get('file_id')}]"})
         elif part.kind == "unknown" and part.raw is not None:
-            text = _unknown_part_text(part.raw)
-            if text:
-                content.append({"type": "text", "text": text})
+            if isinstance(part.raw, dict) and part.raw.get("type") == "file":
+                content.append(dict(part.raw))
+            else:
+                text = _unknown_part_text(part.raw)
+                if text:
+                    content.append({"type": "text", "text": text})
     return content
+
+
+def _summarize_unknown_dict(value: Any) -> Any:
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in ("data", "file_data", "b64_json") and isinstance(v, str) and len(v) > 128:
+                out[k] = f"<{len(v)} chars>"
+            else:
+                out[k] = _summarize_unknown_dict(v)
+        return out
+    if isinstance(value, list):
+        return [_summarize_unknown_dict(item) for item in value]
+    return value
 
 
 def _unknown_part_text(raw: Any) -> str:
@@ -107,11 +129,20 @@ def _unknown_part_text(raw: Any) -> str:
         return raw
     if isinstance(raw, dict):
         raw_type = raw.get("type", "unknown")
+        if raw_type == "document":
+            src = raw.get("source") if isinstance(raw.get("source"), dict) else {}
+            label = raw.get("title") or src.get("media_type") or src.get("url") or "document"
+            return f"[document: {label}]"
+        if raw_type == "file":
+            f = raw.get("file") if isinstance(raw.get("file"), dict) else {}
+            label = f.get("filename") or f.get("file_id") or raw.get("filename") or "file"
+            return f"[file: {label}]"
         for key in ("text", "content", "output", "name", "id"):
             value = raw.get(key)
             if isinstance(value, str) and value:
                 return f"[{raw_type}: {value}]"
-        return f"[{raw_type}: {json.dumps(raw, ensure_ascii=False, default=str)}]"
+        sanitized = _summarize_unknown_dict(raw)
+        return f"[{raw_type}: {json.dumps(sanitized, ensure_ascii=False, default=str)}]"
     return str(raw)
 
 
@@ -235,8 +266,14 @@ def _parts_from_responses_content(content: Any) -> list[InternalPart]:
             if txt:
                 parts.append(text_part(txt, raw=dict(item)))
         elif item_type == "input_image":
-            image_url = item.get("image_url", "")
-            source = {"kind": "url", "url": image_url.get("url", "") if isinstance(image_url, dict) else image_url}
+            image_url = item.get("image_url")
+            url = image_url.get("url", "") if isinstance(image_url, dict) else (image_url or "")
+            if url:
+                source = {"kind": "url", "url": url}
+            elif item.get("file_id"):
+                source = {"kind": "file", "file_id": item.get("file_id")}
+            else:
+                source = {"kind": "url", "url": ""}
             detail = item.get("detail") or (image_url.get("detail") if isinstance(image_url, dict) else None)
             if detail:
                 source["detail"] = detail
@@ -338,17 +375,22 @@ def _anthropic_content_to_parts(content: Any) -> list[InternalPart]:
                 source["url"] = src.get("url")
             if src.get("file_id"):
                 source["file_id"] = src.get("file_id")
-            parts.append(image_part(source, raw=dict(block)))
+            extensions = {"cache_control": block["cache_control"]} if block.get("cache_control") else {}
+            parts.append(image_part(source, raw=dict(block), extensions=extensions))
         elif block_type == "tool_use":
+            extensions = {"cache_control": block["cache_control"]} if block.get("cache_control") else {}
             parts.append(tool_call_part(
                 block.get("id", ""),
                 block.get("name", ""),
                 block.get("input", {}),
                 raw_arguments=block.get("input", {}),
                 raw=dict(block),
+                extensions=extensions,
             ))
         elif block_type == "tool_result":
             extensions = {"is_error": True} if block.get("is_error") else {}
+            if block.get("cache_control"):
+                extensions["cache_control"] = block["cache_control"]
             parts.append(tool_result_part(
                 block.get("tool_use_id", ""),
                 _anthropic_content_to_parts(block.get("content", "")),
@@ -644,15 +686,27 @@ def ir_to_openai_messages(
                     if call_order:
                         tool_results.sort(key=lambda part: call_order.get(part.tool_call_id, len(call_order)))
 
+            hoisted_images: list[InternalPart] = []
             for part in tool_results:
-                content = _parts_to_openai_content(part.parts)
+                text_parts = [sub for sub in part.parts if sub.kind != "image"]
+                image_parts = [sub for sub in part.parts if sub.kind == "image"]
+                hoisted_images.extend(image_parts)
+                content = _parts_to_openai_content(text_parts)
+                if isinstance(content, str):
+                    if not content and image_parts:
+                        content = "[tool returned image]"
+                    if _tool_result_is_error(part) and not content.lstrip().lower().startswith("[error"):
+                        content = f"[error] {content}" if content else "[error] (tool output)"
+                elif isinstance(content, list) and _tool_result_is_error(part):
+                    content = [{"type": "text", "text": "[error]"}, *content]
                 result.append({"role": "tool", "tool_call_id": part.tool_call_id, "content": content or "(tool output)"})
+            pending_user_parts: list[InternalPart] = list(hoisted_images)
             for response_message in response_messages:
                 if response_message.role != "user":
                     continue
-                pending_user_parts = [part for part in response_message.parts if part.kind != "tool_result"]
-                if pending_user_parts:
-                    result.append({"role": "user", "content": _parts_to_openai_content(pending_user_parts)})
+                pending_user_parts.extend(part for part in response_message.parts if part.kind != "tool_result")
+            if pending_user_parts:
+                result.append({"role": "user", "content": _parts_to_openai_content(pending_user_parts)})
             continue
 
         out = {"role": msg.role}
@@ -689,13 +743,32 @@ def ir_to_openai_messages(
     return result
 
 
+def _append_anthropic_user_blocks(anthropic_messages: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> None:
+    if not blocks:
+        return
+    if anthropic_messages and anthropic_messages[-1].get("role") == "user":
+        prev_content = anthropic_messages[-1].get("content")
+        if isinstance(prev_content, list):
+            prev_content.extend(blocks)
+            return
+        if isinstance(prev_content, str):
+            anthropic_messages[-1]["content"] = ([{"type": "text", "text": prev_content}] if prev_content else []) + blocks
+            return
+    anthropic_messages.append({"role": "user", "content": list(blocks)})
+
+
 def ir_to_anthropic_messages(messages: list[InternalMessage]) -> tuple[list[dict[str, Any]], Any]:
     anthropic_messages = []
     system_parts = []
     for msg in messages or []:
         if msg.role == "system":
             system_parts.extend(_parts_to_anthropic_content(msg.parts))
-        elif msg.role in ("user", "assistant"):
+        elif msg.role == "user":
+            content = _parts_to_anthropic_content(msg.parts)
+            if not msg.parts and anthropic_messages and anthropic_messages[-1].get("role") == "user":
+                continue
+            _append_anthropic_user_blocks(anthropic_messages, content)
+        elif msg.role == "assistant":
             content = _parts_to_anthropic_content(msg.parts)
             # 仅当消息本来有内容、但全部是被丢弃的无签名 reasoning 时才跳过：
             # 空 content 会被 Anthropic 以 "non-empty content" 拒绝；而原本就空的
@@ -705,17 +778,18 @@ def ir_to_anthropic_messages(messages: list[InternalMessage]) -> tuple[list[dict
                 and any(part.kind == "reasoning" for part in msg.parts)
             ):
                 continue
-            anthropic_messages.append({"role": msg.role, "content": content})
+            anthropic_messages.append({"role": "assistant", "content": content})
         elif msg.role == "tool":
+            tool_blocks = []
             for part in msg.parts:
                 if part.kind == "tool_result":
                     block = {"type": "tool_result", "tool_use_id": part.tool_call_id, "content": _anthropic_tool_result_content(part.parts)}
                     if _tool_result_is_error(part):
                         block["is_error"] = True
-                    anthropic_messages.append({
-                        "role": "user",
-                        "content": [block],
-                    })
+                    if part.extensions.get("cache_control"):
+                        block["cache_control"] = part.extensions["cache_control"]
+                    tool_blocks.append(block)
+            _append_anthropic_user_blocks(anthropic_messages, tool_blocks)
     system = ""
     if system_parts:
         if all(part.get("type") == "text" and not part.get("cache_control") for part in system_parts):
@@ -743,11 +817,16 @@ def _parts_to_anthropic_content(parts: list[InternalPart]) -> list[dict[str, Any
                 # Anthropic 要求 tool_use.input 必须是对象；合法但顶层为
                 # array/string/number 的 OpenAI 参数需要保留语义并包成对象。
                 args = {"value": args} if args is not None else {}
-            content.append({"type": "tool_use", "id": part.tool_call_id, "name": part.name, "input": args})
+            block = {"type": "tool_use", "id": part.tool_call_id, "name": part.name, "input": args}
+            if part.extensions.get("cache_control"):
+                block["cache_control"] = part.extensions["cache_control"]
+            content.append(block)
         elif part.kind == "tool_result":
             block = {"type": "tool_result", "tool_use_id": part.tool_call_id, "content": _anthropic_tool_result_content(part.parts)}
             if _tool_result_is_error(part):
                 block["is_error"] = True
+            if part.extensions.get("cache_control"):
+                block["cache_control"] = part.extensions["cache_control"]
             content.append(block)
         elif part.kind == "reasoning":
             if part.extensions.get("redacted") or (isinstance(part.raw, dict) and part.raw.get("type") == "redacted_thinking"):
@@ -765,7 +844,10 @@ def _parts_to_anthropic_content(parts: list[InternalPart]) -> list[dict[str, Any
                 # 要求回传带签名块），这里直接丢弃，避免把跨协议转换来的
                 # reasoning_content 变成非法载荷。
         elif part.raw is not None:
-            text = _unknown_part_text(part.raw)
-            if text:
-                content.append({"type": "text", "text": text})
+            if isinstance(part.raw, dict) and part.raw.get("type") == "document":
+                content.append(dict(part.raw))
+            else:
+                text = _unknown_part_text(part.raw)
+                if text:
+                    content.append({"type": "text", "text": text})
     return content or [{"type": "text", "text": ""}]

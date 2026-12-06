@@ -60,25 +60,28 @@ async def iter_output_idle_timeout(
     注意：超时只能在事件循环层“停止等待”，不能把卡在同步 socket 读上的工作线程拉
     回来（liteLLM 同步流）；那条路径的收尾见 ``adapters.streaming.iter_stream_async``。
     """
+    agen = events if hasattr(events, "__anext__") else events.__aiter__()
     if not idle_seconds or idle_seconds <= 0:
-        async for item in events:
-            yield item
+        try:
+            async for item in agen:
+                yield item
+        finally:
+            await aclose_async_iterator(agen)
         return
 
-    agen = events if hasattr(events, "__anext__") else events.__aiter__()
     started = False
     try:
         while True:
             try:
                 if started:
-                    with anyio.fail_after(float(idle_seconds)):
+                    with anyio.move_on_after(float(idle_seconds)) as scope:
                         item = await agen.__anext__()
+                    if scope.cancelled_caught:
+                        raise error_factory(float(idle_seconds))
                 else:
                     item = await agen.__anext__()
             except StopAsyncIteration:
                 return
-            except TimeoutError as exc:
-                raise error_factory(float(idle_seconds)) from exc
             if not started and is_output(item):
                 started = True
             yield item
@@ -175,7 +178,7 @@ async def stream_internal_output(
     streamed_text_parts: list[str] = []
     streamed_reasoning_parts: list[str] = []
     streamed_tool_calls: list[dict[str, Any]] = []
-    current_tool: dict[str, Any] | None = None
+    active_tools: dict[int, dict[str, Any]] = {}
     streamed_usage: dict[str, Any] = {}
     stream_started_at = time.monotonic()
     first_output_at: float | None = None
@@ -191,7 +194,7 @@ async def stream_internal_output(
 
     async def metered_events():
         nonlocal total_tokens, final_model, final_provider_id, visible_output_started, stream_details
-        nonlocal streamed_text_parts, streamed_reasoning_parts, streamed_tool_calls, current_tool, streamed_usage
+        nonlocal streamed_text_parts, streamed_reasoning_parts, streamed_tool_calls, streamed_usage
         nonlocal first_output_at, saw_message_done
         async for event in record_streaming_events(
             events,
@@ -247,40 +250,47 @@ async def stream_internal_output(
                 if first_output_at is None:
                     first_output_at = time.monotonic()
                 if event.tool_call_id or event.name:
-                    current_tool = {
+                    active_tools[event.tool_index] = {
                         "id": event.tool_call_id or "",
                         "name": event.name or "",
                         "arguments": "",
                     }
             elif event.kind == "tool_call_arguments_delta":
-                if current_tool is None:
-                    current_tool = {
+                entry = active_tools.get(event.tool_index)
+                if entry is None:
+                    entry = {
                         "id": event.tool_call_id or "",
                         "name": event.name or "",
                         "arguments": "",
                     }
+                    active_tools[event.tool_index] = entry
                 if event.name:
-                    current_tool["name"] = event.name
+                    entry["name"] = event.name
                 if event.tool_call_id:
-                    current_tool["id"] = event.tool_call_id
-                current_tool["arguments"] = event.arguments or (
-                    (current_tool.get("arguments") or "") + (event.arguments_delta or "")
+                    entry["id"] = event.tool_call_id
+                entry["arguments"] = event.arguments or (
+                    (entry.get("arguments") or "") + (event.arguments_delta or "")
                 )
-            elif event.kind == "tool_call_done" and current_tool is not None:
-                if event.name:
-                    current_tool["name"] = event.name
-                if event.tool_call_id:
-                    current_tool["id"] = event.tool_call_id
-                streamed_tool_calls.append(current_tool)
-                current_tool = None
+            elif event.kind == "tool_call_done":
+                entry = active_tools.pop(event.tool_index, None)
+                if entry is None and (event.tool_call_id or event.name or event.arguments):
+                    entry = {"id": "", "name": "", "arguments": ""}
+                if entry is not None:
+                    if event.name:
+                        entry["name"] = event.name
+                    if event.tool_call_id:
+                        entry["id"] = event.tool_call_id
+                    if event.arguments:
+                        entry["arguments"] = event.arguments
+                    streamed_tool_calls.append(entry)
             elif event.kind == "message_done":
                 saw_message_done = True
                 visible_output_started = True
                 if first_output_at is None:
                     first_output_at = time.monotonic()
-                if current_tool is not None:
-                    streamed_tool_calls.append(current_tool)
-                    current_tool = None
+                for idx in sorted(active_tools):
+                    streamed_tool_calls.append(active_tools[idx])
+                active_tools.clear()
             yield event
 
     response_id = f"resp_{uuid.uuid4().hex}" if endpoint == "responses" else None
@@ -360,14 +370,15 @@ async def stream_internal_output(
             generation_started_at=first_output_at or stream_started_at,
             request_started_at=stream_started_at,
         )
-        increment_global_stats(
-            counters.hard_success,
+        await _record_stream_stats(
+            username,
+            api_key_value,
+            hard_success=counters.hard_success,
+            total_tokens=total_tokens,
             degraded=counters.degraded,
             rejected=counters.rejected,
             cancelled=counters.cancelled,
         )
-        if username != "legacy":
-            increment_user_usage(username, api_key_value, counters.hard_success, total_tokens)
         _app_log.debug(
             "[stream_orchestrator] DONE endpoint=%s provider=%s model=%s total_tokens=%d status=%s",
             endpoint,
@@ -389,6 +400,18 @@ async def stream_internal_output(
             logged_model = str(final_model or model or "-")
             logged_provider = str(final_provider_id or provider_id or "")
             if closed_after_output:
+                if not saw_message_done:
+                    if streamed_reasoning_parts and remember_reasoning_content is not None and conv_key:
+                        remember_reasoning_content(
+                            conv_key,
+                            "".join(streamed_reasoning_parts),
+                            [tc["id"] for tc in streamed_tool_calls if tc.get("id")],
+                        )
+                    if tool_only_turns is not None and conv_key:
+                        if streamed_tool_calls and not streamed_text_parts:
+                            tool_only_turns.increment(conv_key)
+                        else:
+                            tool_only_turns.reset(conv_key)
                 success_details = apply_outcome_to_details(
                     {
                         **stream_details,
@@ -401,42 +424,45 @@ async def stream_internal_output(
                 )
                 _attach_stream_performance(success_details, streamed_usage, first_output_at, stream_started_at)
                 counters = stats_counters_for_status(success_details.get("status", "ok"))
-                await _invoke_log_request(
-                    log_request,
-                    username,
-                    api_key_value,
-                    logged_model,
-                    logged_provider,
-                    endpoint,
-                    counters.hard_success,
-                    total_tokens,
-                    requested_model,
-                    details=success_details,
-                )
-                await _invoke_record_request_log(
-                    record_request_log,
-                    success=counters.hard_success,
-                    status=success_details.get("status", "ok"),
-                    tokens=total_tokens,
-                    details=success_details,
-                    streamed_text_parts=streamed_text_parts,
-                    streamed_reasoning_parts=streamed_reasoning_parts,
-                    streamed_tool_calls=streamed_tool_calls,
-                    streamed_usage=streamed_usage,
-                    final_model=logged_model,
-                    final_provider_id=logged_provider,
-                    visible_output_started=visible_output_started,
-                    generation_started_at=first_output_at or stream_started_at,
-                    request_started_at=stream_started_at,
-                )
-                increment_global_stats(
-                    counters.hard_success,
-                    degraded=counters.degraded,
-                    rejected=counters.rejected,
-                    cancelled=counters.cancelled,
-                )
-                if username != "legacy":
-                    increment_user_usage(username, api_key_value, counters.hard_success, total_tokens)
+                with anyio.CancelScope(shield=True):
+                    with anyio.move_on_after(5.0):
+                        await _invoke_log_request(
+                            log_request,
+                            username,
+                            api_key_value,
+                            logged_model,
+                            logged_provider,
+                            endpoint,
+                            counters.hard_success,
+                            total_tokens,
+                            requested_model,
+                            details=success_details,
+                        )
+                        await _invoke_record_request_log(
+                            record_request_log,
+                            success=counters.hard_success,
+                            status=success_details.get("status", "ok"),
+                            tokens=total_tokens,
+                            details=success_details,
+                            streamed_text_parts=streamed_text_parts,
+                            streamed_reasoning_parts=streamed_reasoning_parts,
+                            streamed_tool_calls=streamed_tool_calls,
+                            streamed_usage=streamed_usage,
+                            final_model=logged_model,
+                            final_provider_id=logged_provider,
+                            visible_output_started=visible_output_started,
+                            generation_started_at=first_output_at or stream_started_at,
+                            request_started_at=stream_started_at,
+                        )
+                        await _record_stream_stats(
+                            username,
+                            api_key_value,
+                            hard_success=counters.hard_success,
+                            total_tokens=total_tokens,
+                            degraded=counters.degraded,
+                            rejected=counters.rejected,
+                            cancelled=counters.cancelled,
+                        )
             else:
                 cancel_details = apply_outcome_to_details(
                     {
@@ -459,42 +485,46 @@ async def stream_internal_output(
                     visible_output_started,
                     total_tokens,
                 )
-                await _invoke_log_request(
-                    log_request,
-                    username,
-                    api_key_value,
-                    logged_model,
-                    logged_provider,
-                    endpoint,
-                    False,
-                    total_tokens,
-                    requested_model,
-                    details=cancel_details,
-                )
-                await _invoke_record_request_log(
-                    record_request_log,
-                    success=False,
-                    status="cancelled",
-                    tokens=total_tokens,
-                    details=cancel_details,
-                    streamed_text_parts=streamed_text_parts,
-                    streamed_reasoning_parts=streamed_reasoning_parts,
-                    streamed_tool_calls=streamed_tool_calls,
-                    streamed_usage=streamed_usage,
-                    final_model=logged_model,
-                    final_provider_id=logged_provider,
-                    visible_output_started=visible_output_started,
-                    generation_started_at=first_output_at or stream_started_at,
-                    request_started_at=stream_started_at,
-                    error_message="client disconnected",
-                )
-                increment_global_stats(False, cancelled=True)
-                if username != "legacy":
-                    # 有意为之：取消不计费用户 token（请求日志仍记录 tokens 供审计），
-                    # 与 fail 路径保持同一口径。
-                    increment_user_usage(username, api_key_value, False, 0)
-            if tool_only_turns is not None and conv_key:
-                tool_only_turns.reset(conv_key)
+                with anyio.CancelScope(shield=True):
+                    with anyio.move_on_after(5.0):
+                        await _invoke_log_request(
+                            log_request,
+                            username,
+                            api_key_value,
+                            logged_model,
+                            logged_provider,
+                            endpoint,
+                            False,
+                            total_tokens,
+                            requested_model,
+                            details=cancel_details,
+                        )
+                        await _invoke_record_request_log(
+                            record_request_log,
+                            success=False,
+                            status="cancelled",
+                            tokens=total_tokens,
+                            details=cancel_details,
+                            streamed_text_parts=streamed_text_parts,
+                            streamed_reasoning_parts=streamed_reasoning_parts,
+                            streamed_tool_calls=streamed_tool_calls,
+                            streamed_usage=streamed_usage,
+                            final_model=logged_model,
+                            final_provider_id=logged_provider,
+                            visible_output_started=visible_output_started,
+                            generation_started_at=first_output_at or stream_started_at,
+                            request_started_at=stream_started_at,
+                            error_message="client disconnected",
+                        )
+                        await _record_stream_stats(
+                            username,
+                            api_key_value,
+                            hard_success=False,
+                            total_tokens=0,
+                            cancelled=True,
+                        )
+                if tool_only_turns is not None and conv_key:
+                    tool_only_turns.reset(conv_key)
             if isinstance(exc, Exception) and not isinstance(exc, asyncio.CancelledError):
                 return
             raise
@@ -561,15 +591,16 @@ async def stream_internal_output(
             request_started_at=stream_started_at,
             error_message=failure_details.get("error_message"),
         )
-        increment_global_stats(
-            False,
+        await _record_stream_stats(
+            username,
+            api_key_value,
+            hard_success=False,
+            total_tokens=0,
             degraded=counters.degraded,
             rejected=counters.rejected,
             cancelled=counters.cancelled,
             stateful_fallback_blocked=bool(failure_details.get("stateful_fallback_blocked")),
         )
-        if username != "legacy":
-            increment_user_usage(username, api_key_value, False, 0)
         if tool_only_turns is not None and conv_key:
             tool_only_turns.reset(conv_key)
         if endpoint == "responses":
@@ -585,6 +616,35 @@ async def stream_internal_output(
         # 避免上游 HTTP 连接只能等 GC 才释放（S5）。
         await aclose_async_iterator(upstream_events)
         await aclose_async_iterator(events)
+
+
+async def _record_stream_stats(
+    username: str,
+    api_key_value: str,
+    *,
+    hard_success: bool,
+    total_tokens: int,
+    degraded: bool = False,
+    rejected: bool = False,
+    cancelled: bool = False,
+    stateful_fallback_blocked: bool = False,
+) -> None:
+    def _write() -> None:
+        stats_kwargs = {
+            "degraded": degraded,
+            "rejected": rejected,
+            "cancelled": cancelled,
+        }
+        if stateful_fallback_blocked:
+            stats_kwargs["stateful_fallback_blocked"] = True
+        increment_global_stats(hard_success, **stats_kwargs)
+        if username != "legacy":
+            increment_user_usage(username, api_key_value, hard_success, total_tokens)
+
+    try:
+        await anyio.to_thread.run_sync(_write)
+    except Exception as exc:  # noqa: BLE001 - 统计写入失败不得改变流终态
+        _app_log.warning("[stream_log] stats update failed: %s", exc)
 
 
 async def _invoke_log_request(log_request, *args, **kwargs) -> None:

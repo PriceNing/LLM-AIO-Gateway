@@ -183,14 +183,22 @@ class InternalRequest:
     def anthropic_tools(self) -> list[dict[str, Any]] | None:
         if not self.tools:
             return None
-        return [
-            {
+        result = []
+        for tool in self.tools:
+            raw = tool.raw if isinstance(tool.raw, dict) else {}
+            tool_type = raw.get("type")
+            if isinstance(tool_type, str) and tool_type not in ("", "function", "custom"):
+                result.append(dict(raw))
+                continue
+            entry = {
                 "name": tool.name,
                 "description": tool.description,
                 "input_schema": tool.parameters,
             }
-            for tool in self.tools
-        ]
+            if isinstance(raw.get("cache_control"), dict):
+                entry["cache_control"] = dict(raw["cache_control"])
+            result.append(entry)
+        return result
 
 
 def _tool_name(tool: dict[str, Any]) -> str:

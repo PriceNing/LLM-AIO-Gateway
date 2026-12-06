@@ -81,7 +81,9 @@ def upstream_status_code(exc: BaseException) -> int | None:
     liteLLM 异常（直接挂 .status_code）以及 OpenAI SDK 的 APIStatusError。
     """
     for item in _exception_chain(exc):
-        status = getattr(item, "status_code", None)
+        status = getattr(item, "upstream_status_code", None)
+        if status is None:
+            status = getattr(item, "status_code", None)
         if status is None:
             status = getattr(getattr(item, "response", None), "status_code", None)
         if isinstance(status, int) and 100 <= status <= 599:
@@ -92,46 +94,30 @@ def upstream_status_code(exc: BaseException) -> int | None:
 def classify_upstream_error(exc: Exception) -> str:
     chain = list(_exception_chain(exc))
 
-    # Prefer timeout/connection signals before HTTP status wrapping.
-    # Anthropic/liteLLM adapters often wrap httpx.TimeoutException as HTTP 502,
-    # which would otherwise hide the timeout trigger from fallback/retry.
+    # Prefer hard timeout/connection types before HTTP status wrapping.
     for item in chain:
         if isinstance(item, (TimeoutError, httpx.TimeoutException)):
             _app_log.debug("[classify_upstream_error] category=timeout exc_type=%s", type(item).__name__)
             return "timeout"
-        if not isinstance(item, HTTPException):
-            text = str(item).lower()
-            exc_name = type(item).__name__.lower()
-            if "timeout" in text or "timed out" in text or "timeout" in exc_name:
-                _app_log.debug("[classify_upstream_error] category=timeout text_match exc_type=%s", type(item).__name__)
-                return "timeout"
 
     for item in chain:
-        if isinstance(item, (httpx.ConnectError, httpx.NetworkError, ConnectionError)):
+        if isinstance(item, (httpx.ConnectError, httpx.NetworkError, httpx.ProtocolError, httpx.ProxyError, ConnectionError)):
             _app_log.debug("[classify_upstream_error] category=connection_error exc_type=%s", type(item).__name__)
             return "connection_error"
 
     for item in chain:
-        if isinstance(item, HTTPException):
-            if item.status_code == 429:
-                _app_log.debug("[classify_upstream_error] category=http_429 exc_type=%s status=%d", type(item).__name__, item.status_code)
-                return "http_429"
-            if 500 <= item.status_code <= 599:
-                _app_log.debug("[classify_upstream_error] category=http_5xx exc_type=%s status=%d", type(item).__name__, item.status_code)
-                return "http_5xx"
-            if 400 <= item.status_code <= 499:
-                _app_log.debug("[classify_upstream_error] category=http_4xx exc_type=%s status=%d", type(item).__name__, item.status_code)
-                return "http_4xx"
-            _app_log.debug("[classify_upstream_error] category=unknown exc_type=%s status=%d", type(item).__name__, item.status_code)
-            return "unknown"
-
-        # httpx.HTTPStatusError keeps the real status on ``response`` rather than
-        # on the exception itself.  Read it before falling back to text matching so
-        # a 502 is not misleadingly reported as a connection failure.
-        status_code = getattr(item, "status_code", None)
+        status_code = getattr(item, "upstream_status_code", None)
         if status_code is None:
-            status_code = getattr(getattr(item, "response", None), "status_code", None)
+            if isinstance(item, HTTPException):
+                status_code = item.status_code
+            else:
+                status_code = getattr(item, "status_code", None)
+                if status_code is None:
+                    status_code = getattr(getattr(item, "response", None), "status_code", None)
         if status_code is not None and isinstance(status_code, int):
+            if status_code == 408:
+                _app_log.debug("[classify_upstream_error] category=timeout exc_type=%s status=%d", type(item).__name__, status_code)
+                return "timeout"
             if status_code == 429:
                 _app_log.debug("[classify_upstream_error] category=http_429 exc_type=%s status=%d", type(item).__name__, status_code)
                 return "http_429"
@@ -141,6 +127,17 @@ def classify_upstream_error(exc: Exception) -> str:
             if 400 <= status_code <= 499:
                 _app_log.debug("[classify_upstream_error] category=http_4xx exc_type=%s status=%d", type(item).__name__, status_code)
                 return "http_4xx"
+            _app_log.debug("[classify_upstream_error] category=unknown exc_type=%s status=%d", type(item).__name__, status_code)
+            return "unknown"
+
+    # Only match timeout heuristics when no authoritative HTTP status exists on the chain.
+    for item in chain:
+        if not isinstance(item, HTTPException):
+            text = str(item).lower()
+            exc_name = type(item).__name__.lower()
+            if "timeout" in text or "timed out" in text or "timeout" in exc_name:
+                _app_log.debug("[classify_upstream_error] category=timeout text_match exc_type=%s", type(item).__name__)
+                return "timeout"
 
     text = str(exc).lower()
     # 429 必须作为独立状态码出现（非数字边界），否则 "14293 tokens"、端口
@@ -196,7 +193,7 @@ def is_same_target_retryable(exc: Exception, trigger: str | None = None) -> bool
     if category != "connection_error":
         return False
     for item in _exception_chain(exc):
-        if isinstance(item, (httpx.ConnectError, httpx.NetworkError, ConnectionError)):
+        if isinstance(item, (httpx.ConnectError, httpx.NetworkError, httpx.ProtocolError, httpx.ProxyError, ConnectionError)):
             return True
         text = str(item).lower()
         if any(token in text for token in _CONNECTION_RETRY_TOKENS):

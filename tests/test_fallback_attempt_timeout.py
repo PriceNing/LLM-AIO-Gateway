@@ -320,20 +320,19 @@ async def test_native_responses_stream_idle_timeout_cuts_dead_stream(temp_db, mo
     )
 
     collected = []
-    with pytest.raises(TimeoutError):
-        async for frame in proxy._native_responses_stream_with_accounting(
-            dead_frames(),
-            username="alice",
-            api_key_value="k",
-            model="native-m",
-            provider_id="native-p",
-            requested_model="native-m",
-            policy={},
-            request_body={},
-        ):
-            collected.append(frame)
+    async for frame in proxy._native_responses_stream_with_accounting(
+        dead_frames(),
+        username="alice",
+        api_key_value="k",
+        model="native-m",
+        provider_id="native-p",
+        requested_model="native-m",
+        policy={},
+        request_body={},
+    ):
+        collected.append(frame)
 
-    # 已转发的帧不会被撤回；L-17 起中途失败会追加 response.failed 终帧
+    # 已转发的帧不会被撤回；L-17 起中途失败会追加 response.failed 终帧并干净收尾
     assert collected[:len(frames)] == frames
     assert b'"response.failed"' in collected[-1]
     assert collected[-1] != frames[-1]

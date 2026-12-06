@@ -1,6 +1,7 @@
 import json
 import time
 import uuid
+from typing import Any
 
 from app.adapters.output import tool_arguments_to_input
 from app.core.output import InternalOutputEvent, InternalOutputMessage, InternalToolCallOutput
@@ -105,9 +106,19 @@ def _openai_usage_payload(usage: dict) -> dict:
         "completion_tokens": completion,
         "total_tokens": int(usage.get("total_tokens", prompt + completion) or (prompt + completion)),
     }
-    cached = int(usage.get("prompt_cache_hit_tokens", 0) or 0)
+    prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    cached = int(
+        usage.get("prompt_cache_hit_tokens")
+        or usage.get("cache_read_input_tokens")
+        or prompt_details.get("cached_tokens")
+        or 0
+    )
     if cached:
         payload["prompt_tokens_details"] = {"cached_tokens": cached}
+    completion_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+    reasoning = int(usage.get("reasoning_tokens") or completion_details.get("reasoning_tokens") or 0)
+    if reasoning:
+        payload["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return payload
 
 
@@ -138,7 +149,8 @@ async def render_chat_completions_sse(events, *, model: str, include_usage: bool
             delta = {"role": event.role}
         elif event.kind == "tool_call_start":
             tool_calls.add(event.tool_index)
-            tool_headers.add(event.tool_index)
+            if event.tool_call_id or event.name:
+                tool_headers.add(event.tool_index)
             _tool_log.debug("[egress_chat_stream] tool_start index=%d id=%s name=%s", event.tool_index, event.tool_call_id, event.name)
             delta = {
                 "tool_calls": [{
@@ -149,9 +161,10 @@ async def render_chat_completions_sse(events, *, model: str, include_usage: bool
                 }]
             }
         elif event.kind == "tool_call_arguments_delta":
-            header = event.tool_index not in tool_headers
+            header = event.tool_index not in tool_headers and bool(event.tool_call_id or event.name)
             tool_calls.add(event.tool_index)
-            tool_headers.add(event.tool_index)
+            if header:
+                tool_headers.add(event.tool_index)
             call = {
                 "index": event.tool_index,
                 "function": {"arguments": event.arguments_delta},
@@ -168,7 +181,10 @@ async def render_chat_completions_sse(events, *, model: str, include_usage: bool
                 usage_payload = _openai_usage_payload(event.usage)
             continue
         elif event.kind == "message_done":
-            yield _chat_chunk(chat_id, model, {}, event.finish_reason or ("tool_calls" if tool_calls else "stop"))
+            done_reason = event.finish_reason or "stop"
+            if done_reason == "stop" and tool_calls:
+                done_reason = "tool_calls"
+            yield _chat_chunk(chat_id, model, {}, done_reason)
             if include_usage:
                 # OpenAI 规范要求 include_usage 时在最后一个 finish 块之后补发
                 # choices=[] 的 usage 块。
@@ -232,7 +248,7 @@ async def render_completions_sse(events, *, model: str):
 
 
 def _completion_chunk(cmpl_id: str, model: str, text: str, finish_reason):
-    return f"data: {json.dumps({'id': cmpl_id, 'object': 'text_completion.chunk', 'created': int(time.time()), 'model': model, 'choices': [{'index': 0, 'text': text, 'finish_reason': finish_reason}]}, ensure_ascii=False)}\n\n"
+    return f"data: {json.dumps({'id': cmpl_id, 'object': 'text_completion', 'created': int(time.time()), 'model': model, 'choices': [{'index': 0, 'text': text, 'finish_reason': finish_reason}]}, ensure_ascii=False)}\n\n"
 
 
 def _responses_tool_ids(event: InternalOutputEvent) -> tuple[str, str]:
@@ -256,6 +272,13 @@ def _responses_tool_name(raw_name: str, namespace_tools: dict[str, dict[str, str
     mapped = namespace_tools.get(raw_name)
     if isinstance(mapped, dict):
         return mapped.get("namespace") or None, mapped.get("name") or raw_name
+    if "__" in raw_name:
+        namespace, name = raw_name.split("__", 1)
+        mapped = namespace_tools.get(raw_name)
+        if isinstance(mapped, dict):
+            return mapped.get("namespace") or None, mapped.get("name") or name
+        if namespace and name and not raw_name.startswith("mcp__"):
+            return namespace, name
     if "-" in raw_name:
         namespace, name = raw_name.split("-", 1)
         mapped = namespace_tools.get(name)
@@ -320,10 +343,40 @@ def _custom_tool_state_delta(state: dict, argument_field: str) -> str:
     return delta
 
 
+def _responses_usage_payload(usage: dict | None) -> dict[str, Any]:
+    raw = usage or {}
+    input_tokens = int(raw.get("input_tokens", raw.get("prompt_tokens", 0)) or 0)
+    output_tokens = int(raw.get("output_tokens", raw.get("completion_tokens", 0)) or 0)
+    total_tokens = int(raw.get("total_tokens", input_tokens + output_tokens) or (input_tokens + output_tokens))
+    payload: dict[str, Any] = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    }
+    prompt_details = raw.get("prompt_tokens_details") if isinstance(raw.get("prompt_tokens_details"), dict) else {}
+    cached = int(
+        raw.get("prompt_cache_hit_tokens")
+        or raw.get("cache_read_input_tokens")
+        or prompt_details.get("cached_tokens")
+        or 0
+    )
+    if cached:
+        payload["input_tokens_details"] = {"cached_tokens": cached}
+    return payload
+
+
 async def render_responses_sse(events, *, model: str, previous_response_id: str | None = None, response_id: str | None = None, extra: dict | None = None):
     resp_id = response_id or f"resp_{uuid.uuid4().hex}"
     msg_id = f"msg_{uuid.uuid4().hex}"
     created_at = int(time.time())
+    seq = 0
+
+    def _emit(payload: dict) -> str:
+        nonlocal seq
+        out = {**payload, "sequence_number": seq}
+        seq += 1
+        return f"data: {json.dumps(out, ensure_ascii=False)}\n\n"
+
     response_base = {
         "id": resp_id,
         "object": "response",
@@ -335,8 +388,8 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
         "metadata": {},
         "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
     }
-    yield f"data: {json.dumps({'type': 'response.created', 'response': response_base})}\n\n"
-    yield f"data: {json.dumps({'type': 'response.in_progress', 'response': response_base})}\n\n"
+    yield _emit({"type": "response.created", "response": response_base})
+    yield _emit({"type": "response.in_progress", "response": response_base})
 
     text_item_added = False
     text_content_added = False
@@ -344,7 +397,7 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
     output_index_counter = 0
     accumulated_text = ""
     accumulated_reasoning = ""
-    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    usage: dict[str, Any] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     tool_states: dict[int, dict] = {}
     completion_entries: list[tuple[int, dict]] = []
     saw_message_done = False
@@ -361,12 +414,12 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
                 text_output_index = output_index_counter
                 output_index_counter += 1
                 text_item_added = True
-                yield f"data: {json.dumps({'type': 'response.output_item.added', 'output_index': text_output_index, 'item': {'type': 'message', 'id': msg_id, 'status': 'in_progress', 'role': 'assistant', 'content': []}})}\n\n"
+                yield _emit({"type": "response.output_item.added", "output_index": text_output_index, "item": {"type": "message", "id": msg_id, "status": "in_progress", "role": "assistant", "content": []}})
             if not text_content_added:
                 text_content_added = True
-                yield f"data: {json.dumps({'type': 'response.content_part.added', 'output_index': text_output_index, 'content_index': 0, 'part': {'type': 'output_text', 'text': '', 'annotations': []}})}\n\n"
+                yield _emit({"type": "response.content_part.added", "item_id": msg_id, "output_index": text_output_index, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}})
             accumulated_text += event.text
-            yield f"data: {json.dumps({'type': 'response.output_text.delta', 'output_index': text_output_index, 'content_index': 0, 'delta': event.text})}\n\n"
+            yield _emit({"type": "response.output_text.delta", "item_id": msg_id, "output_index": text_output_index, "content_index": 0, "delta": event.text, "logprobs": []})
         elif event.kind == "reasoning_delta":
             accumulated_reasoning += event.reasoning
             # 仅带 signature 的 reasoning 事件（Anthropic 加密思考签名透传）没有
@@ -379,45 +432,67 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
                     "type": "reasoning", "id": f"rs_{uuid.uuid4().hex}",
                     "status": "in_progress", "summary": [],
                 }
-                yield f"data: {json.dumps({'type': 'response.output_item.added', 'output_index': reasoning_output_index, 'item': reasoning_item}, ensure_ascii=False)}\n\n"
+                yield _emit({"type": "response.output_item.added", "output_index": reasoning_output_index, "item": reasoning_item})
         elif event.kind == "tool_call_start":
+            if event.tool_index in tool_states:
+                state = tool_states[event.tool_index]
+                if event.tool_call_id:
+                    state["id"] = event.tool_call_id
+                if event.call_id:
+                    state["call_id"] = event.call_id
+                if event.name:
+                    state["name"] = event.name
+                continue
             tool_id, call_id = _responses_tool_ids(event)
-            state = tool_states.setdefault(event.tool_index, {
+            state = {
                 "id": tool_id,
                 "call_id": call_id,
                 "name": event.name,
                 "arguments": "",
                 "output_index": output_index_counter,
                 "item_added": True,
-            })
+            }
+            tool_states[event.tool_index] = state
             output_index_counter += 1
             _tool_log.debug("[egress_responses_stream] tool_start index=%d id=%s call_id=%s name=%s output_index=%d", event.tool_index, state["id"], state["call_id"], state["name"], state["output_index"])
-            yield f"data: {json.dumps({'type': 'response.output_item.added', 'output_index': state['output_index'], 'item': _responses_tool_item_from_state(state, status='in_progress', extra=extra)})}\n\n"
+            yield _emit({"type": "response.output_item.added", "output_index": state["output_index"], "item": _responses_tool_item_from_state(state, status="in_progress", extra=extra)})
         elif event.kind == "tool_call_arguments_delta":
-            tool_id, call_id = _responses_tool_ids(event)
-            state = tool_states.setdefault(event.tool_index, {
-                "id": tool_id,
-                "call_id": call_id,
-                "name": event.name,
-                "arguments": "",
-                "output_index": output_index_counter,
-                "item_added": False,
-            })
+            if event.tool_index in tool_states:
+                state = tool_states[event.tool_index]
+                if event.tool_call_id and str(state.get("id") or "").startswith("fc_") and not str(event.tool_call_id).startswith("fc_"):
+                    state["id"] = event.tool_call_id
+                if event.call_id:
+                    state["call_id"] = event.call_id
+                if event.name and not state.get("name"):
+                    state["name"] = event.name
+            else:
+                tool_id, call_id = _responses_tool_ids(event)
+                state = {
+                    "id": tool_id,
+                    "call_id": call_id,
+                    "name": event.name,
+                    "arguments": "",
+                    "output_index": output_index_counter,
+                    "item_added": False,
+                }
+                tool_states[event.tool_index] = state
             if not state.get("item_added"):
                 output_index_counter = max(output_index_counter, state["output_index"] + 1)
                 state["item_added"] = True
-                yield f"data: {json.dumps({'type': 'response.output_item.added', 'output_index': state['output_index'], 'item': _responses_tool_item_from_state(state, status='in_progress', extra=extra)})}\n\n"
+                yield _emit({"type": "response.output_item.added", "output_index": state["output_index"], "item": _responses_tool_item_from_state(state, status="in_progress", extra=extra)})
             state["arguments"] = event.arguments or (state["arguments"] + event.arguments_delta)
             custom_tool = _responses_custom_tools(extra).get(state.get("name") or "")
             if custom_tool:
                 argument_field = custom_tool.get("argument_field") or ("patch" if state.get("name") == "apply_patch" else "input")
                 delta = _custom_tool_state_delta(state, argument_field)
                 if delta:
-                    yield f"data: {json.dumps({'type': 'response.custom_tool_call_input.delta', 'output_index': state['output_index'], 'call_id': state['call_id'], 'delta': delta})}\n\n"
+                    ctc_item_id = state["id"] if str(state["id"]).startswith("ctc_") else f"ctc_{state['id']}"
+                    yield _emit({"type": "response.custom_tool_call_input.delta", "item_id": ctc_item_id, "output_index": state["output_index"], "call_id": state["call_id"], "delta": delta})
             else:
-                yield f"data: {json.dumps({'type': 'response.function_call_arguments.delta', 'output_index': state['output_index'], 'call_id': state['call_id'], 'delta': event.arguments_delta})}\n\n"
+                yield _emit({"type": "response.function_call_arguments.delta", "item_id": state["id"], "output_index": state["output_index"], "call_id": state["call_id"], "delta": event.arguments_delta})
         elif event.kind == "usage":
-            usage.update({k: v for k, v in event.usage.items() if k in usage})
+            if event.usage:
+                usage = _responses_usage_payload(event.usage)
         elif event.kind == "message_done":
             finish_reason = event.finish_reason or finish_reason
             _app_log.debug("[egress_responses_stream] message_done finish_reason=%s", finish_reason)
@@ -437,8 +512,8 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
 
     if text_item_added:
         if text_content_added:
-            yield f"data: {json.dumps({'type': 'response.output_text.done', 'output_index': text_output_index, 'content_index': 0, 'text': accumulated_text})}\n\n"
-            yield f"data: {json.dumps({'type': 'response.content_part.done', 'output_index': text_output_index, 'content_index': 0, 'part': {'type': 'output_text', 'text': accumulated_text, 'annotations': []}})}\n\n"
+            yield _emit({"type": "response.output_text.done", "item_id": msg_id, "output_index": text_output_index, "content_index": 0, "text": accumulated_text, "logprobs": []})
+            yield _emit({"type": "response.content_part.done", "item_id": msg_id, "output_index": text_output_index, "content_index": 0, "part": {"type": "output_text", "text": accumulated_text, "annotations": []}})
         msg_out = {"type": "message", "id": msg_id, "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": accumulated_text, "annotations": []}]}
         completed_items.append((text_output_index, msg_out))
         completion_entries.append((text_output_index, msg_out))
@@ -449,20 +524,23 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
         if custom_tool:
             argument_field = custom_tool.get("argument_field") or ("patch" if state.get("name") == "apply_patch" else "input")
             delta = _custom_tool_state_delta(state, argument_field)
+            ctc_item_id = state["id"] if str(state["id"]).startswith("ctc_") else f"ctc_{state['id']}"
             if delta:
-                yield f"data: {json.dumps({'type': 'response.custom_tool_call_input.delta', 'output_index': state['output_index'], 'call_id': state['call_id'], 'delta': delta})}\n\n"
-            yield f"data: {json.dumps({'type': 'response.custom_tool_call_input.done', 'output_index': state['output_index'], 'call_id': state['call_id'], 'input': custom_tool_input_from_arguments(state['arguments'], argument_field)})}\n\n"
+                yield _emit({"type": "response.custom_tool_call_input.delta", "item_id": ctc_item_id, "output_index": state["output_index"], "call_id": state["call_id"], "delta": delta})
+            yield _emit({"type": "response.custom_tool_call_input.done", "item_id": ctc_item_id, "output_index": state["output_index"], "call_id": state["call_id"], "input": custom_tool_input_from_arguments(state["arguments"], argument_field)})
         else:
-            yield f"data: {json.dumps({'type': 'response.function_call_arguments.done', 'output_index': state['output_index'], 'call_id': state['call_id'], 'arguments': state['arguments']})}\n\n"
+            _ns, response_name = _responses_tool_name(state.get("name") or "", _responses_namespace_tools(extra))
+            yield _emit({"type": "response.function_call_arguments.done", "item_id": state["id"], "name": response_name, "output_index": state["output_index"], "call_id": state["call_id"], "arguments": state["arguments"]})
         item = _responses_tool_item_from_state(state, status="completed", extra=extra)
-        completed_items.append((state['output_index'], item))
-        completion_entries.append((state['output_index'], item))
+        completed_items.append((state["output_index"], item))
+        completion_entries.append((state["output_index"], item))
 
     for output_index, item in sorted(completed_items, key=lambda entry: entry[0]):
-        yield f"data: {json.dumps({'type': 'response.output_item.done', 'output_index': output_index, 'item': item}, ensure_ascii=False)}\n\n"
+        yield _emit({"type": "response.output_item.done", "output_index": output_index, "item": item})
 
+    terminal_event_type = "response.incomplete" if finish_reason == "length" else "response.completed"
     completed = {
-        "type": "response.completed",
+        "type": terminal_event_type,
         "response": {
             "id": resp_id,
             "object": "response",
@@ -485,8 +563,28 @@ async def render_responses_sse(events, *, model: str, previous_response_id: str 
         len(tool_states),
         usage.get("total_tokens", 0),
     )
-    yield f"data: {json.dumps(completed)}\n\n"
+    yield _emit(completed)
     yield "data: [DONE]\n\n"
+
+
+def _anthropic_usage_payload(usage: dict | None, *, fallback_input: int = 0, fallback_output: int = 0) -> dict[str, int]:
+    raw = usage or {}
+    in_tok = raw.get("input_tokens")
+    if in_tok is None:
+        in_tok = raw.get("prompt_tokens")
+    out_tok = raw.get("output_tokens")
+    if out_tok is None:
+        out_tok = raw.get("completion_tokens")
+    input_tokens = int(fallback_input if in_tok is None else in_tok)
+    output_tokens = int(fallback_output if out_tok is None else out_tok)
+    payload: dict[str, int] = {"input_tokens": input_tokens, "output_tokens": output_tokens}
+    cache_read = int(raw.get("cache_read_input_tokens") or raw.get("prompt_cache_hit_tokens") or 0)
+    cache_create = int(raw.get("cache_creation_input_tokens") or raw.get("prompt_cache_miss_tokens") or 0)
+    if cache_read:
+        payload["cache_read_input_tokens"] = cache_read
+    if cache_create:
+        payload["cache_creation_input_tokens"] = cache_create
+    return payload
 
 
 async def render_anthropic_messages_sse(events, *, model: str):
@@ -504,6 +602,8 @@ async def render_anthropic_messages_sse(events, *, model: str):
     accumulated_reasoning = ""
     input_tokens = 0
     output_tokens = 0
+    cache_read_tokens = 0
+    cache_creation_tokens = 0
     finish_reason = "stop"
     tool_states: dict[int, dict] = {}
 
@@ -514,6 +614,7 @@ async def render_anthropic_messages_sse(events, *, model: str):
                     yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': thinking_index, 'delta': {'type': 'signature_delta', 'signature': thinking_signature}})}\n\n"
                 yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': thinking_index})}\n\n"
                 thinking_started = False
+                thinking_signature = ""
             if not text_started:
                 text_started = True
                 text_index = next_block_index
@@ -524,8 +625,8 @@ async def render_anthropic_messages_sse(events, *, model: str):
         elif event.kind == "reasoning_delta":
             signature = getattr(event, "reasoning_signature", "") or ""
             if signature:
-                thinking_signature = signature
-            if event.reasoning:
+                thinking_signature += signature
+            if event.reasoning or signature:
                 if not thinking_started:
                     if text_started:
                         # Anthropic content block 生命周期不得交叠：text 块还开着时
@@ -537,33 +638,66 @@ async def render_anthropic_messages_sse(events, *, model: str):
                     thinking_index = next_block_index
                     next_block_index += 1
                     yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': thinking_index, 'content_block': {'type': 'thinking', 'thinking': ''}})}\n\n"
-                accumulated_reasoning += event.reasoning
-                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': thinking_index, 'delta': {'type': 'thinking_delta', 'thinking': event.reasoning}})}\n\n"
+                if event.reasoning:
+                    accumulated_reasoning += event.reasoning
+                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': thinking_index, 'delta': {'type': 'thinking_delta', 'thinking': event.reasoning}})}\n\n"
+        elif event.kind == "redacted_thinking":
+            data = getattr(event, "redacted_thinking_data", "") or ""
+            if data:
+                if thinking_started:
+                    if thinking_signature:
+                        yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': thinking_index, 'delta': {'type': 'signature_delta', 'signature': thinking_signature}})}\n\n"
+                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': thinking_index})}\n\n"
+                    thinking_started = False
+                    thinking_signature = ""
+                if text_started:
+                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': text_index})}\n\n"
+                    text_started = False
+                redacted_index = next_block_index
+                next_block_index += 1
+                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': redacted_index, 'content_block': {'type': 'redacted_thinking', 'data': data}})}\n\n"
+                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': redacted_index})}\n\n"
         elif event.kind == "tool_call_start":
             # 不在此处预留 block index：Anthropic SSE 要求 content block 按 index 顺序
             # 流式输出，而 tool 块在流末尾才补发，提前预留会先于后续 text 块造成乱序。
-            tool_states[event.tool_index] = {
-                "id": event.tool_call_id or f"toolu_{event.tool_index}",
-                "name": event.name,
-                "arguments": "",
-            }
+            existing = tool_states.get(event.tool_index)
+            if existing is None:
+                tool_states[event.tool_index] = {
+                    "id": event.tool_call_id or f"toolu_{uuid.uuid4().hex[:20]}",
+                    "name": event.name,
+                    "arguments": "",
+                }
+            else:
+                if event.tool_call_id:
+                    existing["id"] = event.tool_call_id
+                if event.name:
+                    existing["name"] = event.name
             _tool_log.debug("[egress_messages_stream] tool_start index=%d id=%s name=%s", event.tool_index, event.tool_call_id, event.name)
         elif event.kind == "tool_call_arguments_delta":
             state = tool_states.setdefault(event.tool_index, {
-                "id": event.tool_call_id or f"toolu_{event.tool_index}",
+                "id": event.tool_call_id or f"toolu_{uuid.uuid4().hex[:20]}",
                 "name": event.name,
                 "arguments": "",
             })
+            if event.tool_call_id and not state.get("id"):
+                state["id"] = event.tool_call_id
+            if event.name and not state.get("name"):
+                state["name"] = event.name
             state["arguments"] = event.arguments or (state["arguments"] + event.arguments_delta)
         elif event.kind == "usage":
             # 显式报 0 也是权威值：`or` 合并会把"上游把计数重置为 0"的帧当成
             # 缺省而保留旧值，累计口径下统计偏高（bug-2026-10-05 L-5）。
-            incoming_input = event.usage.get("input_tokens")
-            incoming_output = event.usage.get("output_tokens")
-            if incoming_input is not None:
-                input_tokens = int(incoming_input)
-            if incoming_output is not None:
-                output_tokens = int(incoming_output)
+            u = _anthropic_usage_payload(
+                event.usage,
+                fallback_input=input_tokens,
+                fallback_output=output_tokens,
+            )
+            input_tokens = u["input_tokens"]
+            output_tokens = u["output_tokens"]
+            if "cache_read_input_tokens" in u:
+                cache_read_tokens = u["cache_read_input_tokens"]
+            if "cache_creation_input_tokens" in u:
+                cache_creation_tokens = u["cache_creation_input_tokens"]
         elif event.kind == "message_done":
             finish_reason = event.finish_reason or finish_reason
             _app_log.debug("[egress_messages_stream] message_done finish_reason=%s", finish_reason)
@@ -573,6 +707,7 @@ async def render_anthropic_messages_sse(events, *, model: str):
         if thinking_signature:
             yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': thinking_index, 'delta': {'type': 'signature_delta', 'signature': thinking_signature}})}\n\n"
         yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': thinking_index})}\n\n"
+        thinking_signature = ""
     if text_started:
         yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': text_index})}\n\n"
 
@@ -582,11 +717,20 @@ async def render_anthropic_messages_sse(events, *, model: str):
         state["block_index"] = next_block_index
         next_block_index += 1
         tool_input = tool_arguments_to_input(state["arguments"])
+        if not isinstance(tool_input, dict):
+            tool_input = {"value": tool_input} if tool_input is not None else {}
         yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': state['block_index'], 'content_block': {'type': 'tool_use', 'id': state['id'], 'name': state['name'], 'input': {}}})}\n\n"
         yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': state['block_index'], 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(tool_input, ensure_ascii=False)}})}\n\n"
         yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': state['block_index']})}\n\n"
 
-    yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': _anthropic_stop_reason(finish_reason), 'stop_sequence': None}, 'usage': {'input_tokens': input_tokens, 'output_tokens': output_tokens}})}\n\n"
+    effective_finish = "tool_calls" if tool_states and finish_reason == "stop" else finish_reason
+    stop_reason = _anthropic_stop_reason(effective_finish)
+    usage_out: dict[str, int] = {"input_tokens": input_tokens, "output_tokens": output_tokens}
+    if cache_read_tokens:
+        usage_out["cache_read_input_tokens"] = cache_read_tokens
+    if cache_creation_tokens:
+        usage_out["cache_creation_input_tokens"] = cache_creation_tokens
+    yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': usage_out})}\n\n"
     yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
     _app_log.debug(
         "[egress_messages_stream] DONE model=%s message_id=%s text_chars=%d reasoning_chars=%d tool_calls=%d input_tokens=%d output_tokens=%d stop_reason=%s",
@@ -597,31 +741,36 @@ async def render_anthropic_messages_sse(events, *, model: str):
         len(tool_states),
         input_tokens,
         output_tokens,
-        _anthropic_stop_reason(finish_reason),
+        stop_reason,
     )
 
 
 async def render_responses_error_sse(*, model: str, message: str, previous_response_id: str | None = None, response_id: str | None = None):
-    # 复用已发出的 response id，避免 created(A) / completed(B) 身份不连续。
+    # 复用已发出的 response id，避免 created(A) / failed(B) 身份不连续。
     resp_id = response_id or f"resp_{uuid.uuid4().hex}"
     created_at = int(time.time())
-    yield f"data: {json.dumps({'type': 'error', 'error': {'message': message, 'type': 'server_error'}})}\n\n"
-    completed = {
-        "type": "response.completed",
+    base = {
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+        "previous_response_id": previous_response_id or None,
+        "metadata": {},
+        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    }
+    yield f"data: {json.dumps({'type': 'response.created', 'sequence_number': 0, 'response': base}, ensure_ascii=False)}\n\n"
+    failed = {
+        "type": "response.failed",
+        "sequence_number": 1,
         "response": {
-            "id": resp_id,
-            "object": "response",
-            "created_at": created_at,
+            **base,
             "status": "failed",
-            "model": model,
-            "output": [],
-            "previous_response_id": previous_response_id or None,
-            "metadata": {},
-            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-            "status_details": {"error": {"type": "server_error", "message": message}},
+            "error": {"code": "server_error", "message": message},
         },
     }
-    yield f"data: {json.dumps(completed)}\n\n"
+    yield f"data: {json.dumps(failed, ensure_ascii=False)}\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -647,13 +796,16 @@ def render_chat_completion(output: InternalOutputMessage, *, model: str) -> dict
             }
             for tool in output.tool_calls
         ]
+    finish_reason = output.finish_reason or "stop"
+    if output.tool_calls and finish_reason == "stop":
+        finish_reason = "tool_calls"
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "message": resp_msg, "finish_reason": output.finish_reason or "stop"}],
-        "usage": output.usage,
+        "choices": [{"index": 0, "message": resp_msg, "finish_reason": finish_reason}],
+        "usage": _openai_usage_payload(output.usage or {}),
     }
 
 
@@ -696,29 +848,33 @@ def render_anthropic_message(output: InternalOutputMessage, *, model: str) -> di
         if getattr(output, "reasoning_signature", ""):
             thinking_block["signature"] = output.reasoning_signature
         content_blocks.append(thinking_block)
+    for data in getattr(output, "redacted_thinking", None) or []:
+        if data:
+            content_blocks.append({"type": "redacted_thinking", "data": data})
     if output.text:
         content_blocks.append({"type": "text", "text": output.text})
     for tool in output.tool_calls:
+        tool_input = tool_arguments_to_input(tool.arguments)
+        if not isinstance(tool_input, dict):
+            tool_input = {"value": tool_input} if tool_input is not None else {}
         content_blocks.append({
             "type": "tool_use",
-            "id": tool.id,
+            "id": tool.id or f"toolu_{uuid.uuid4().hex[:20]}",
             "name": tool.name,
-            "input": tool_arguments_to_input(tool.arguments),
+            "input": tool_input,
         })
     if not content_blocks:
         content_blocks.append({"type": "text", "text": ""})
+    effective_finish = "tool_calls" if output.tool_calls and (output.finish_reason or "stop") == "stop" else output.finish_reason
     return {
         "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
         "role": output.role or "assistant",
         "content": content_blocks,
         "model": model,
-        "stop_reason": _anthropic_stop_reason(output.finish_reason),
+        "stop_reason": _anthropic_stop_reason(effective_finish),
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": output.usage.get("prompt_tokens", output.usage.get("input_tokens", 0)),
-            "output_tokens": output.usage.get("completion_tokens", output.usage.get("output_tokens", 0)),
-        },
+        "usage": _anthropic_usage_payload(output.usage),
     }
 
 
@@ -769,11 +925,7 @@ def render_response(output: InternalOutputMessage, *, model: str, previous_respo
         "previous_response_id": previous_response_id or None,
         "output": rendered_output,
         "incomplete_details": {"reason": "max_output_tokens"} if output.finish_reason == "length" else None,
-        "usage": {
-            "input_tokens": output.usage.get("prompt_tokens", output.usage.get("input_tokens", 0)),
-            "output_tokens": output.usage.get("completion_tokens", output.usage.get("output_tokens", 0)),
-            "total_tokens": output.usage.get("total_tokens", 0),
-        },
+        "usage": _responses_usage_payload(output.usage),
     }
 
 

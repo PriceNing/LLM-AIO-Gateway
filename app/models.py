@@ -2,7 +2,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 
 class ModelInfo(BaseModel):
-    id: str = Field(pattern=r"^[a-zA-Z0-9._-]+$")
+    id: str = Field(pattern=r"^[a-zA-Z0-9._:/@-]+$")
     name: str
     enabled: bool = True
 

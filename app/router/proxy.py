@@ -2,6 +2,7 @@ import asyncio
 import json
 import copy
 import hashlib
+import logging
 import threading
 import time
 import uuid
@@ -50,6 +51,7 @@ from app.core.image_results import (
 from app.core.image_batch import image_invocation_cache
 from app.core.image_orchestration import (
     run_image_bridge,
+    image_bridge_invocations,
     events_to_message as _events_to_message,
     message_to_events as _message_to_events,
     image_generator_identity as _image_generator_identity,
@@ -405,14 +407,36 @@ async def _generate_and_store_cached(
     # 多个等待者会长期占用 anyio 线程池。超时后失效幂等键并报错，
     # 客户端重试可重新发起。
     wait_timeout = float(get_default("image_generation_batch_timeout_seconds", 2400)) + 60
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
+
+    def _relay_claim_future(done_fut):
+        def _apply():
+            if waiter.done():
+                return
+            if done_fut.cancelled():
+                waiter.set_exception(RuntimeError("image generation was cancelled; retry the request"))
+                return
+            exc = done_fut.exception()
+            if exc is not None:
+                waiter.set_exception(exc)
+            else:
+                waiter.set_result(done_fut.result())
+
+        try:
+            loop.call_soon_threadsafe(_apply)
+        except RuntimeError:
+            pass
+
+    claim.future.add_done_callback(_relay_claim_future)
     try:
-        # 不再用 to_thread 阻塞等待：anyio 默认线程池（40 线程）同时承载认证、
-        # 非流式调用、store_image_results 等所有阻塞操作——少量长等待者即可
-        # 饥死整个池，甚至抢夺同批次 owner 自己需要的线程（bug-2026-10-05 H-5）。
-        # concurrent.futures.Future 可由 asyncio 直接挂载等待，零线程占用。
-        cached = await asyncio.wait_for(asyncio.wrap_future(claim.future), timeout=wait_timeout)
+        # 不再用 to_thread 或 wrap_future 等待：前者会饥死 anyio 线程池，
+        # 后者在单个等待者超时/取消时会连带 cancel 共享 concurrent.futures.Future，
+        # 误杀同批次其他等待者（bug-2026-10-05 H-5）。per-waiter Future 完全隔离取消。
+        cached = await asyncio.wait_for(waiter, timeout=wait_timeout)
     except (TimeoutError, asyncio.TimeoutError):
-        image_invocation_cache.invalidate(cache_key)
+        if not claim.future.done():
+            image_invocation_cache.invalidate(cache_key)
         raise RuntimeError(f"image generation wait timed out after {int(wait_timeout)}s")
     if not all(item.path.is_file() for item in cached.stored):
         image_invocation_cache.invalidate(cache_key)
@@ -714,28 +738,47 @@ async def _native_responses_stream_with_accounting(events, *, username, api_key_
                 response_body = payload.get("response")
                 terminal_error = payload.get("error") or (response_body or {}).get("error")
                 failed = payload.get("type") != "response.completed"
-                if not failed and not saw_output and not native_response_has_output(response_body):
-                    failed = True
-                    terminal_error = "native Responses completed without client-visible output"
+                if not failed and not saw_output:
+                    if native_response_has_output(response_body):
+                        saw_output = True
+                    else:
+                        failed = True
+                        terminal_error = "native Responses completed without client-visible output"
                 if not failed:
-                    capability = get_model_responses_capability(provider_id, model) or {}
-                    update_model_responses_capability(
-                        provider_id,
-                        model,
-                        status="supported",
-                        streaming=True,
-                        streaming_status="supported",
-                        tool_types=capability.get("responses_tool_types") or [],
-                        expires_at=responses_capability_expiry("supported"),
-                    )
+                    def _mark_native_stream_supported() -> None:
+                        capability = get_model_responses_capability(provider_id, model) or {}
+                        update_model_responses_capability(
+                            provider_id,
+                            model,
+                            status="supported",
+                            streaming=True,
+                            streaming_status="supported",
+                            tool_types=capability.get("responses_tool_types") or [],
+                            error=RESPONSES_CAPABILITY_PROBE_MARKER,
+                            expires_at=responses_capability_expiry("supported"),
+                        )
+                        if isinstance(request_body, dict) and request_body.get("tools"):
+                            set_model_responses_tools_capability(
+                                provider_id,
+                                model,
+                                status="supported",
+                                expires_at=responses_capability_expiry("supported"),
+                            )
+                    await anyio.to_thread.run_sync(_mark_native_stream_supported)
             if payload and payload.get("type") == "response.output_item.done":
                 item = payload.get("item") or {}
                 if native_completed_output_item(item):
                     completed_output_item = True
                 observed = observed_response_tool_types({"output": [item]})
                 if observed:
-                    capability = get_model_responses_capability(provider_id, model) or {}
-                    update_model_responses_tool_types(provider_id, model, list(set(capability.get("responses_tool_types") or []) | observed))
+                    def _record_tool_types() -> None:
+                        capability = get_model_responses_capability(provider_id, model) or {}
+                        update_model_responses_tool_types(
+                            provider_id,
+                            model,
+                            list(set(capability.get("responses_tool_types") or []) | observed),
+                        )
+                    await anyio.to_thread.run_sync(_record_tool_types)
             yield frame
     except BaseException as exc:
         failed = True
@@ -745,6 +788,13 @@ async def _native_responses_stream_with_accounting(events, *, username, api_key_
         # （bug-2026-10-05 L-17）。客户端已走/生成器被关闭时写帧必然失败或
         # 非法（GeneratorExit 中 yield），静默跳过。
         if not client_disconnected and not isinstance(exc, GeneratorExit):
+            terminal_error = error_detail_for_log(exc)
+            _error_log.error(
+                "[responses native stream] provider=%s model=%s error=%s",
+                provider_id,
+                model,
+                terminal_error,
+            )
             error_payload = {
                 "type": "response.failed",
                 "response": {
@@ -762,90 +812,94 @@ async def _native_responses_stream_with_accounting(events, *, username, api_key_
                 yield f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n".encode("utf-8")
             except Exception:
                 pass
+            if isinstance(exc, Exception) and not isinstance(exc, asyncio.CancelledError):
+                return
         raise
     finally:
-        # 本生成器被客户端断开提前关闭时，正在迭代的 stream_iter 不会自动关闭；
-        # 显式关闭以级联释放内层上游连接（S5，bug-2026-10-05 H-4）。
-        await aclose_async_iterator(stream_iter)
-        usage = (response_body or {}).get("usage") or {}
-        tokens = usage.get("total_tokens") or 0
-        # Codex closes the SSE after a completed tool/message item and then
-        # continues with a follow-up request. That is a finished turn, not a
-        # user cancel.
-        closed_after_output = bool(client_disconnected and completed_output_item and not terminal_error)
-        if closed_after_output:
-            failed = False
-        success = (bool(response_body) and not failed and saw_output) or closed_after_output
-        response_id = (response_body or {}).get("id")
-        if success and response_id and remember_response_chain_key and conv_key:
-            remember_response_chain_key(response_id, conv_key)
-        details = {
-            **routing_details_from_policy(policy),
-            **_thinking_fields_from_payload(request_body if isinstance(request_body, dict) else {}),
-            "responses_mode": "native",
-            "upstream_endpoint": upstream_endpoint,
-            "stream": True,
-            "fallback_attempts": fallback_attempts or [],
-        }
-        if len(fallback_attempts or []) > 1:
-            details.update({"fallback_status": "used", "attempt_index": len(fallback_attempts) - 1})
-        if closed_after_output:
-            details.update({"client_disconnected": True, "stream_closed_after_output": True})
-        elif client_disconnected:
-            details.update({"status": "cancelled", "client_disconnected": True, "error_message": "client disconnected"})
-        elif not saw_output and response_body and not client_disconnected:
-            details.update({"native_empty_output": True, "native_failure_reason": "empty_completed_response"})
-        elif failed and response_body:
-            details.update({"status": "partial", "partial_output": True})
-        elif saw_output and not response_body and not client_disconnected:
-            details.update({"status": "partial", "partial_output": True, "native_failure_reason": "missing_completed_event"})
-        details = apply_outcome_to_details(
-            details,
-            success=success,
-            partial_output=bool(not closed_after_output and saw_output and (failed or not response_body)),
-        )
-        _attach_stream_performance(details, usage, first_output_at, stream_started_at)
-        status = details.get("status", "ok" if success else "fail")
-        if success:
-            error_text = ""
-        elif client_disconnected:
-            error_text = "client disconnected"
-        elif terminal_error:
-            error_text = str(terminal_error)
-        elif saw_output:
-            error_text = "native Responses stream ended after client-visible output without a completed event"
-        else:
-            error_text = "native Responses stream did not complete"
-
-        def _accounting():
-            # 记账是每请求最重的同步写入（全量 request_body 的 json.dumps +
-            # SQLite 写），必须离开事件循环，与 streaming.py 的 P1 优化同口径。
-            _log_request(username, api_key_value, model, provider_id, "responses", success, tokens, requested_model, details=details)
-            _record_request_log(
-                endpoint="responses",
-                username=username,
-                api_key_value=api_key_value,
-                requested_model=requested_model,
-                final_model=model,
-                final_provider=provider_id,
-                request_body=request_body,
-                response_body=response_body,
+        with anyio.CancelScope(shield=True):
+            # 本生成器被客户端断开提前关闭时，正在迭代的 stream_iter 不会自动关闭；
+            # 显式关闭以级联释放内层上游连接（S5，bug-2026-10-05 H-4）。
+            await aclose_async_iterator(stream_iter)
+            usage = (response_body or {}).get("usage") or {}
+            tokens = usage.get("total_tokens") or 0
+            # Codex closes the SSE after a completed tool/message item and then
+            # continues with a follow-up request. That is a finished turn, not a
+            # user cancel.
+            closed_after_output = bool(client_disconnected and completed_output_item and not terminal_error)
+            if closed_after_output:
+                failed = False
+            success = (bool(response_body) and not failed and saw_output) or closed_after_output
+            response_id = (response_body or {}).get("id")
+            if success and response_id and remember_response_chain_key and conv_key:
+                remember_response_chain_key(response_id, conv_key)
+            details = {
+                **routing_details_from_policy(policy),
+                **_thinking_fields_from_payload(request_body if isinstance(request_body, dict) else {}),
+                "responses_mode": "native",
+                "upstream_endpoint": upstream_endpoint,
+                "stream": True,
+                "fallback_attempts": fallback_attempts or [],
+            }
+            if len(fallback_attempts or []) > 1:
+                details.update({"fallback_status": "used", "attempt_index": len(fallback_attempts) - 1})
+            if closed_after_output:
+                details.update({"client_disconnected": True, "stream_closed_after_output": True})
+            elif client_disconnected:
+                details.update({"status": "cancelled", "client_disconnected": True, "error_message": "client disconnected"})
+            elif not saw_output and response_body and not client_disconnected:
+                details.update({"native_empty_output": True, "native_failure_reason": "empty_completed_response"})
+            elif failed and response_body:
+                details.update({"status": "partial", "partial_output": True})
+            elif saw_output and not response_body and not client_disconnected:
+                details.update({"status": "partial", "partial_output": True, "native_failure_reason": "missing_completed_event"})
+            details = apply_outcome_to_details(
+                details,
                 success=success,
-                status=status,
-                tokens=tokens,
-                usage=usage,
-                details=details,
-                error_message=error_text,
-                stream=True,
-                request_started_at=stream_started_at,
-                generation_started_at=first_output_at or stream_started_at,
+                partial_output=bool(not closed_after_output and saw_output and (failed or not response_body)),
             )
-            _record_success_metrics(username, api_key_value, tokens, status)
+            _attach_stream_performance(details, usage, first_output_at, stream_started_at)
+            status = details.get("status", "ok" if success else "fail")
+            if success:
+                error_text = ""
+            elif client_disconnected:
+                error_text = "client disconnected"
+            elif terminal_error:
+                error_text = str(terminal_error)
+            elif saw_output:
+                error_text = "native Responses stream ended after client-visible output without a completed event"
+            else:
+                error_text = "native Responses stream did not complete"
 
-        try:
-            await anyio.to_thread.run_sync(_accounting)
-        except Exception as accounting_exc:
-            _app_log.warning("[responses native accounting] failed: %s", accounting_exc)
+            def _accounting():
+                # 记账是每请求最重的同步写入（全量 request_body 的 json.dumps +
+                # SQLite 写），必须离开事件循环，与 streaming.py 的 P1 优化同口径。
+                _log_request(username, api_key_value, model, provider_id, "responses", success, tokens, requested_model, details=details)
+                _record_request_log(
+                    endpoint="responses",
+                    username=username,
+                    api_key_value=api_key_value,
+                    requested_model=requested_model,
+                    final_model=model,
+                    final_provider=provider_id,
+                    request_body=request_body,
+                    response_body=response_body,
+                    success=success,
+                    status=status,
+                    tokens=tokens,
+                    usage=usage,
+                    details=details,
+                    error_message=error_text,
+                    stream=True,
+                    request_started_at=stream_started_at,
+                    generation_started_at=first_output_at or stream_started_at,
+                )
+                _record_success_metrics(username, api_key_value, tokens, status)
+
+            try:
+                with anyio.move_on_after(5.0):
+                    await anyio.to_thread.run_sync(_accounting)
+            except Exception as accounting_exc:
+                _app_log.warning("[responses native accounting] failed: %s", accounting_exc)
 
 
 def _native_downgrade_details(exc: Exception, attempts: list[dict] | None = None) -> dict:
@@ -873,14 +927,15 @@ def _native_downgrade_details(exc: Exception, attempts: list[dict] | None = None
 
 async def _wait_for_native_response_output(events) -> bytes:
     """Buffer native SSE until usable output, rejecting empty completion before fallback."""
-    buffered = b""
+    collected = bytearray()
+    pending = b""
     saw_output = False
     while True:
         try:
             chunk = await events.__anext__()
         except StopAsyncIteration:
             if saw_output:
-                return buffered
+                return bytes(collected)
             # 首输出前上游正常关流：旧实现让裸 StopAsyncIteration 冒到回退层，
             # 被兜底归为 connection_error，"空响应"在日志里记成"连接故障"，
             # 误导排查（bug-2026-10-05 L-19）。给退化完成一个专属错误与成因，
@@ -889,13 +944,14 @@ async def _wait_for_native_response_output(events) -> bytes:
             error.empty_stream_response = True
             _attach_request_details(error, native_failure_reason="stream_closed_before_output")
             raise error from None
-        buffered += chunk
-        while (split := split_sse_frame(buffered)) is not None:
+        collected.extend(chunk)
+        pending += chunk
+        while (split := split_sse_frame(pending)) is not None:
             frame, rest = split
             payload = sse_payload(frame)
             saw_output = saw_output or native_sse_payload_has_output(payload)
             if saw_output:
-                return buffered
+                return bytes(collected)
             if payload:
                 sse_error = native_sse_error_message(payload)
                 if sse_error:
@@ -911,8 +967,8 @@ async def _wait_for_native_response_output(events) -> bytes:
                     response = payload.get("response")
                     if not saw_output and not native_response_has_output(response):
                         raise _native_empty_output_error(response)
-                    return buffered
-            buffered = rest
+                    return bytes(collected)
+            pending = rest
 
 
 async def _native_response_with_fallbacks(internal, *, stream: bool, required_tool_types: set[str], stateful_markers: list[str] | None = None):
@@ -922,6 +978,8 @@ async def _native_response_with_fallbacks(internal, *, stream: bool, required_to
     targets = [primary]
     has_tools = bool(internal.tools)
     stateful_markers = list(stateful_markers or [])
+    budget = _lookup_fallback_budget(primary.provider_id, primary.model)
+    attempt_timeout = budget.attempt_timeout if budget.matched else None
     # Capability mismatch is local routing information, rather than an upstream
     # failure.  Still consult the configured fallback chain: otherwise an
     # advanced Responses request is rejected before it can reach a compatible
@@ -936,6 +994,7 @@ async def _native_response_with_fallbacks(internal, *, stream: bool, required_to
         )
         if capability_fallback.matched:
             targets = candidate_targets(primary, capability_fallback.chain)
+            attempt_timeout = capability_fallback.attempt_timeout
     last_exc = None
     index = 0
     attempts = []
@@ -969,7 +1028,12 @@ async def _native_response_with_fallbacks(internal, *, stream: bool, required_to
                 # stream fallback invariant.
                 events = stream_native_response(provider, attempt)
                 try:
-                    first = await _wait_for_native_response_output(events)
+                    first = await _await_with_attempt_timeout(
+                        _wait_for_native_response_output(events),
+                        timeout_s=attempt_timeout,
+                        target=target,
+                        provider_id=provider_id,
+                    )
                 except BaseException:
                     # 首字节判定失败时生成器挂起在 yield 处，内部 async with
                     # 持有上游连接；不显式关闭就只能等 GC（S5 不变量）。
@@ -987,58 +1051,65 @@ async def _native_response_with_fallbacks(internal, *, stream: bool, required_to
                         await aclose_async_iterator(events)
                 attempts.append({"index": index, "stage": "primary" if index == 0 else "fallback", "target": target.model, "provider_id": provider_id, "status": "success"})
                 return prefixed(), target, provider_id, attempts
-            response = await post_native_response(provider, attempt)
+            response = await _await_with_attempt_timeout(
+                post_native_response(provider, attempt),
+                timeout_s=attempt_timeout,
+                target=target,
+                provider_id=provider_id,
+            )
             if not native_response_has_output(response):
                 raise _native_empty_output_error(response)
             attempts.append({"index": index, "stage": "primary" if index == 0 else "fallback", "target": target.model, "provider_id": provider_id, "status": "success"})
-            set_model_responses_capability(
-                provider_id, target.model, status="supported",
-                streaming=False, streaming_status="unknown",
-                error=RESPONSES_CAPABILITY_PROBE_MARKER,
-                expires_at=responses_capability_expiry("supported"),
-            )
-            if has_tools:
-                # 带 tools 的原生成功是工具形态的正向证据，解除既有负向记录。
-                set_model_responses_tools_capability(
+            def _mark_native_nonstream_supported() -> None:
+                set_model_responses_capability(
                     provider_id, target.model, status="supported",
+                    streaming=False, streaming_status="unknown",
+                    error=RESPONSES_CAPABILITY_PROBE_MARKER,
                     expires_at=responses_capability_expiry("supported"),
                 )
+                if has_tools:
+                    # 带 tools 的原生成功是工具形态的正向证据，解除既有负向记录。
+                    set_model_responses_tools_capability(
+                        provider_id, target.model, status="supported",
+                        expires_at=responses_capability_expiry("supported"),
+                    )
+            await anyio.to_thread.run_sync(_mark_native_nonstream_supported)
             return response, target, provider_id, attempts
         except Exception as exc:
             last_exc = exc
             is_empty_native = bool(getattr(exc, "native_empty_output", False))
             is_protocol_unsupported = native_error_is_explicitly_unsupported(exc)
             error_status = upstream_status_code(exc)
-            tool_shape_rejection = bool(internal.tools) and error_status is not None and 400 <= error_status <= 499
-            if is_protocol_unsupported:
-                set_model_responses_capability(provider_id, target.model, status="unsupported", expires_at=responses_capability_expiry("unsupported"), error=error_detail_for_log(exc))
-            elif tool_shape_rejection:
-                # 含 tools 请求收到权威 4xx（如 thinking 模式拒绝强制 tool_choice、上游不支持
-                # custom 工具）只证明“工具形态”不被原生支持：记工具形态级负向能力，
-                # 后续带工具请求直接走 Chat（兼容路径），文本/流式继续原生。
-                # 不能回到旧行为“整体降 unknown”：会把文本拖离原生（5 分钟摆动）；
-                # 也不能简单“保持能力不动”：Codex 类 client-owned 工具的降级被策略阻断，
-                # 保持能力会让每个请求都撞原生硬失败（审查 15 轮回归教训）。
-                set_model_responses_tools_capability(
-                    provider_id, target.model, status="unsupported",
-                    expires_at=responses_capability_expiry("unsupported"),
-                    error=error_detail_for_log(exc),
-                )
-                _app_log.info(
-                    "[responses capability] tool-shape 4xx (%s) on provider=%s model=%s; recording tool-shape negative, keeping model text capability as-is",
-                    error_status, provider_id, target.model,
-                )
-            else:
-                # 真空白响应（零 output item，含 EmptyNativeResponsesError）无“请求形态”归因，
-                # 是上游原生实现不可用的直接证据，仍记 transient 300s 自保护
-                # （实现决定，缘由审查 14 轮 #3 提出）。
-                mark_model_responses_unknown(provider_id, target.model, exc)
+            tool_shape_rejection = bool(internal.tools) and error_status in (400, 422)
+            def _record_native_failure_capability() -> None:
+                if is_protocol_unsupported:
+                    set_model_responses_capability(provider_id, target.model, status="unsupported", expires_at=responses_capability_expiry("unsupported"), error=error_detail_for_log(exc))
+                elif tool_shape_rejection:
+                    # 含 tools 请求收到参数/结构 400/422 只证明“工具形态”不被原生支持：
+                    # 记工具形态级负向能力，后续带工具请求直接走 Chat，文本/流式继续原生。
+                    set_model_responses_tools_capability(
+                        provider_id, target.model, status="unsupported",
+                        expires_at=responses_capability_expiry("unsupported"),
+                        error=error_detail_for_log(exc),
+                    )
+                    _app_log.info(
+                        "[responses capability] tool-shape %s on provider=%s model=%s; recording tool-shape negative, keeping model text capability as-is",
+                        error_status, provider_id, target.model,
+                    )
+                else:
+                    # 真空白响应（零 output item，含 EmptyNativeResponsesError）无“请求形态”归因，
+                    # 是上游原生实现不可用的直接证据，仍记 transient 300s 自保护。
+                    mark_model_responses_unknown(provider_id, target.model, exc)
+            await anyio.to_thread.run_sync(_record_native_failure_capability)
             attempts.append({"index": index, "stage": "primary" if index == 0 else "fallback", "target": target.model, "provider_id": provider_id, "status": "failed", "trigger": classify_upstream_error(exc), "error": error_detail_for_log(exc)})
             if index == 0:
                 decision = apply_fallback_policy(provider_id, target.model, classify_upstream_error(exc))
+                if not decision.matched and budget.matched and classify_upstream_error(exc) == "timeout":
+                    decision = budget
                 if is_empty_native and not decision.matched:
                     decision = apply_fallback_policy(provider_id, target.model, "")
                 if decision.matched:
+                    attempt_timeout = decision.attempt_timeout
                     # A failed primary native request may have created provider-
                     # side response/tool state.  Do not migrate a stateful
                     # Responses turn to another provider.  This guard is
@@ -1130,13 +1201,14 @@ def _log_upstream_http_exception_failure(
     model: str,
     provider_id: str,
     body: dict,
+    log_id: int | None = None,
 ) -> None:
     """HTTPException 透传路径也要留下失败日志与统计。
 
     状态码语义保留给客户端（429/502 等），但管理端的失败率/请求日志
     不能因为透传而丢失记录。
     """
-    status = "rejected" if 400 <= int(exc.status_code or 500) < 500 else "fail"
+    status = "fail"
     details = _request_details_from_exception(
         exc,
         stream=False,
@@ -1144,15 +1216,18 @@ def _log_upstream_http_exception_failure(
         attempted_provider=provider_id or "",
     )
     details["status"] = status
+    logged_model = str(details.get("attempted_model") or model or requested_model)
+    logged_provider = str(details.get("attempted_provider") or provider_id or "")
     counters = stats_counters_for_status(status)
-    _log_request(username, api_key_value, model or requested_model, provider_id or "", endpoint, False, 0, requested_model, details=details)
+    _log_request(username, api_key_value, logged_model, logged_provider, endpoint, False, 0, requested_model, details=details)
     _record_request_log(
         endpoint=endpoint,
         username=username, api_key_value=api_key_value, requested_model=requested_model,
-        final_model=model or requested_model, final_provider=provider_id or "",
+        final_model=logged_model, final_provider=logged_provider,
         request_body=body, response_body=None,
         success=False, status=status, tokens=0, details=details,
         error_message=error_detail_for_log(exc),
+        log_id=log_id,
     )
     increment_global_stats(False, degraded=counters.degraded, rejected=counters.rejected, cancelled=counters.cancelled)
     if username != "legacy":
@@ -1294,6 +1369,31 @@ def _record_success_metrics(username: str, api_key_value: str, tokens: int, stat
     )
     if username != "legacy":
         increment_user_usage(username, api_key_value, counters.hard_success, tokens)
+
+
+def _record_failure_metrics(
+    username: str,
+    api_key_value: str,
+    *,
+    degraded: bool = False,
+    rejected: bool = False,
+    cancelled: bool = False,
+    stateful_fallback_blocked: bool = False,
+) -> None:
+    stats_kwargs = {
+        "degraded": degraded,
+        "rejected": rejected,
+        "cancelled": cancelled,
+    }
+    if stateful_fallback_blocked:
+        stats_kwargs["stateful_fallback_blocked"] = True
+    increment_global_stats(False, **stats_kwargs)
+    if username and username != "legacy":
+        increment_user_usage(username, api_key_value, False, 0)
+
+
+async def _record_failure_metrics_async(*args, **kwargs):
+    return await anyio.to_thread.run_sync(partial(_record_failure_metrics, *args, **kwargs))
 
 
 def _log_rejected_request(
@@ -1782,16 +1882,20 @@ async def _call_nonstream_with_fallbacks(policy, internal, *, temperature, max_t
             break
 
     for index, target in enumerate(targets[1:], 1):
+        fallback_provider_id = _fallback_provider_id_for_target(target)
         attempt_internal = await _internal_for_target_attempt(internal, target, is_fallback=True)
-        attempt_internal.target_model = target.model
-        attempt_internal.provider_id = target.provider_id
+        attempt_internal = replace(
+            attempt_internal,
+            target_model=target.model,
+            provider_id=target.provider_id,
+        )
         try:
             _app_log.info(
                 "[%s fallback.attempt.start] index=%d target=%s provider=%s after_error=%s",
                 log_label,
                 index,
                 target.model,
-                target.provider_id or "-",
+                fallback_provider_id or "-",
                 error_detail_for_log(last_exc) if last_exc else "",
             )
             output, provider_info, adapter_provider_id = await _await_with_attempt_timeout(
@@ -1805,13 +1909,14 @@ async def _call_nonstream_with_fallbacks(policy, internal, *, temperature, max_t
                 ),
                 timeout_s=attempt_timeout,
                 target=target,
-                provider_id=target.provider_id or "",
+                provider_id=fallback_provider_id,
             )
+            resolved_pid = adapter_provider_id or fallback_provider_id or ""
             fallback_attempts.append(_fallback_attempt_record(
                 index=index,
                 stage="fallback",
                 target=target,
-                provider_id=target.provider_id or "",
+                provider_id=resolved_pid,
                 status="success",
             ))
             _attach_output_request_details(
@@ -1831,7 +1936,7 @@ async def _call_nonstream_with_fallbacks(policy, internal, *, temperature, max_t
                 index=index,
                 stage="fallback",
                 target=target,
-                provider_id=target.provider_id or "",
+                provider_id=fallback_provider_id,
                 status="failed",
                 trigger=trigger,
                 error=exc,
@@ -1841,7 +1946,7 @@ async def _call_nonstream_with_fallbacks(policy, internal, *, temperature, max_t
                 stream=False,
                 status="fail",
                 attempted_model=target.model,
-                attempted_provider=target.provider_id or "",
+                attempted_provider=fallback_provider_id,
                 error_trigger=trigger,
                 error_stage="fallback",
                 fallback_status="attempt_failed",
@@ -1853,7 +1958,7 @@ async def _call_nonstream_with_fallbacks(policy, internal, *, temperature, max_t
                 log_label,
                 index,
                 target.model,
-                target.provider_id or "-",
+                fallback_provider_id or "-",
                 trigger,
                 error_detail_for_log(exc),
             )
@@ -1994,8 +2099,11 @@ async def _stream_events_with_fallbacks(internal, *, temperature, max_tokens, lo
         target = targets[index]
         stage = "primary" if index == 0 else "fallback"
         attempt_internal = await _internal_for_target_attempt(internal, target, is_fallback=index > 0)
-        attempt_internal.target_model = target.model
-        attempt_internal.provider_id = target.provider_id
+        attempt_internal = replace(
+            attempt_internal,
+            target_model=target.model,
+            provider_id=target.provider_id,
+        )
         fallback_provider_id = _fallback_provider_id_for_target(target)
         emitted = False
         pending_events = []
@@ -2035,7 +2143,7 @@ async def _stream_events_with_fallbacks(internal, *, temperature, max_tokens, lo
                     provider_id=adapter_provider_id or fallback_provider_id or "",
                 ),
                 idle_seconds=idle_seconds,
-                is_output=_is_client_visible_stream_event,
+                is_output=_stream_output_starts_client_clock,
                 error_factory=lambda idle: _stream_idle_timeout_error(
                     idle,
                     model=target.model,
@@ -2255,8 +2363,8 @@ async def _stream_events_with_fallbacks(internal, *, temperature, max_tokens, lo
         finally:
             # 本轮无论成功、失败还是被上层提前丢弃，都必须释放上游流；
             # 否则被下一轮覆盖的旧生成器只能等 GC 才关闭（S5）。
-            # timed_events 的 finally 会级联关闭它包裹的 events，无需重复关闭。
             await aclose_async_iterator(timed_events)
+            await aclose_async_iterator(events)
 
     _app_log.error(
         "[%s fallback.stream.exhausted] primary=%s provider=%s candidates=%d error=%s",
@@ -2468,6 +2576,8 @@ def _tools_preview(body: dict) -> str:
 
 def _log_request_body(username: str, model: str, endpoint: str, body: dict) -> None:
     """Log request metadata for debugging (truncated body, DEBUG level by default)."""
+    if not _req_log.isEnabledFor(logging.DEBUG):
+        return
     _req_log.debug(
         "[%s] user=%s model=%s stream=%s tools=%d msgs=%d body_len=%d",
         endpoint, username, model,
@@ -2950,7 +3060,10 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     # 原样 passthrough，不做任何意图判断或强制纠正。
     image_enabled = bool(provider_info and get_model_image_generation(adapter_provider_id, model))
     chat_user_text = _chat_latest_user_text(internal)
-    image_bridge = should_inject_image_bridge(image_enabled=image_enabled)
+    image_bridge = should_inject_image_bridge(
+        image_enabled=image_enabled,
+        tool_choice=body.get("tool_choice"),
+    )
     if image_bridge:
         configure_internal_image_bridge(internal, body)
         _app_log.info(
@@ -2958,6 +3071,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             model, adapter_provider_id or "-", stream,
         )
 
+    image_request_log_id = 0
+    _chat_image_log_id_box = [0]
     try:
         if stream:
             events = _stream_events_with_fallbacks(
@@ -2972,11 +3087,16 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 # 续接事件（客户端看到：实时文本 -> 暂停生成 -> 图片结果/续轮）。
                 bridge_call_events: list = []
                 forwarded_tool_indexes: set = set()
-                image_log_id_box = [0]
+                planner_usage_snapshot: dict = {}
+                bridge_outcome_details_box: list[dict | None] = [None]
+                bridge_target_box: list[tuple[str, str] | None] = [None]
+                image_log_id_box = _chat_image_log_id_box
                 source_events = events  # 闭包晚绑定：先固定上游事件流，避免下方 events 重绑定后迭代到自身
 
-                async def _run_bridge_continuation():
+                async def _run_bridge_continuation(held_done_event=None):
                     planner_output = _events_to_message(bridge_call_events)
+                    if planner_usage_snapshot and not planner_output.usage:
+                        planner_output.usage = dict(planner_usage_snapshot)
                     _maybe_repair_tool_leak(planner_output, internal, endpoint="chat.image_bridge", provider_id=adapter_provider_id)
                     bridge_model = internal.target_model
 
@@ -3031,6 +3151,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                         )
                         return details, final_model, provider_id
 
+                    if image_bridge_invocations(planner_output):
+                        # Emit the progress notice BEFORE blocking on backend generation.
+                        yield InternalOutputEvent(
+                            kind="text_delta", text="\n\n（正在生成图片，请稍候…）\n\n",
+                        )
+
                     outcome = await run_image_bridge(
                         internal, policy=policy, model=bridge_model, temperature=temperature, max_tokens=max_tokens,
                         base_details={**routing_details_from_policy(policy), **_thinking_fields_from_payload(body)},
@@ -3059,20 +3185,26 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                         log_label="chat.image_bridge",
                     )
                     if outcome is None:
+                        if held_done_event is not None:
+                            if forwarded_tool_indexes and (held_done_event.finish_reason or "stop") != "tool_calls":
+                                held_done_event = replace(held_done_event, finish_reason="tool_calls")
+                            yield held_done_event
                         return
+                    bridge_outcome_details_box[0] = dict(outcome.details or {})
+                    bridge_target_box[0] = (
+                        outcome.bridge_final_model or bridge_model,
+                        outcome.bridge_final_provider or adapter_provider_id,
+                    )
                     if outcome.display_mode == "passthrough":
                         _app_log.info(
                             "[chat.image_bridge passthrough] model=%s provider=%s tool_calls=%d",
                             outcome.bridge_final_model, outcome.bridge_final_provider or "-",
                             len(outcome.image_output.tool_calls),
                         )
-                    else:
-                        # 生图是流末续接执行，客户端已收到实时文本，先发一条
-                        # 提示避免看起来卡住。
-                        yield InternalOutputEvent(
-                            kind="text_delta", text="\n\n（正在生成图片，请稍候…）\n\n",
-                        )
+                    tool_index_offset = (max(forwarded_tool_indexes) + 1) if forwarded_tool_indexes else 0
                     for ev in _message_to_events(outcome.image_output):
+                        if ev.kind in ("tool_call_start", "tool_call_arguments_delta", "tool_call_done") and tool_index_offset:
+                            ev = replace(ev, tool_index=ev.tool_index + tool_index_offset)
                         if (
                             ev.kind == "message_done"
                             and forwarded_tool_indexes
@@ -3094,11 +3226,13 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                                 continue
                             if ev.kind == "tool_call_start":
                                 forwarded_tool_indexes.add(ev.tool_index)
+                            if ev.kind == "usage" and ev.usage:
+                                planner_usage_snapshot.update(ev.usage)
                             if ev.kind == "message_done" and bridge_call_events:
                                 # renderer 在 message_done 处终止迭代（源流不会被耗尽），
                                 # 所以 bridge 必须在转发 message_done 之前执行；续接事件
                                 # 自带最终 message_done。
-                                async for cont in _run_bridge_continuation():
+                                async for cont in _run_bridge_continuation(held_done_event=ev):
                                     yield cont
                                 return
                             yield ev
@@ -3117,13 +3251,35 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 # 同一 log_id 覆盖它，避免请求列表里留下中间态记录。
                 _base_stream_recorder = _build_stream_recorder("chat_completions", username, api_key_value, requested_model, body)
 
+                def _bridge_aware_log_request(
+                    log_username, log_api_key, log_model, log_provider, log_endpoint,
+                    log_success, log_tokens, log_req_model, details=None, **kw
+                ):
+                    merged_details = dict(details or {})
+                    if bridge_outcome_details_box[0]:
+                        merged_details.update(bridge_outcome_details_box[0])
+                    final_m, final_p = bridge_target_box[0] or (log_model, log_provider)
+                    _log_request(
+                        log_username, log_api_key, final_m, final_p, log_endpoint,
+                        log_success, log_tokens, log_req_model, details=merged_details, **kw
+                    )
+
                 def _bridge_aware_stream_recorder(**payload):
                     if image_log_id_box[0]:
                         payload["log_id"] = image_log_id_box[0]
+                    if bridge_outcome_details_box[0]:
+                        merged_details = dict(payload.get("details") or {})
+                        merged_details.update(bridge_outcome_details_box[0])
+                        payload["details"] = merged_details
+                    if bridge_target_box[0]:
+                        payload["final_model"] = bridge_target_box[0][0]
+                        payload["final_provider_id"] = bridge_target_box[0][1]
                     _base_stream_recorder(**payload)
 
+                stream_log_request = _bridge_aware_log_request
                 record_request_log = _bridge_aware_stream_recorder
             else:
+                stream_log_request = _log_request
                 record_request_log = _build_stream_recorder("chat_completions", username, api_key_value, requested_model, body)
             return StreamingResponse(
                 _stream_internal_output(
@@ -3134,7 +3290,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                     api_key_value=api_key_value,
                     provider_id=adapter_provider_id,
                     requested_model=requested_model,
-                    log_request=_log_request,
+                    log_request=stream_log_request,
                     record_request_log=record_request_log,
                     conv_key=conv_key,
                     remember_reasoning_content=_remember_reasoning_content,
@@ -3186,7 +3342,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 "image_artifact_count": 0,
                 "status": "running",
             }
-            _image_log_id_box = [0]
+            _image_log_id_box = _chat_image_log_id_box
 
             def _record_running():
                 _image_log_id_box[0] = _record_request_log(
@@ -3332,6 +3488,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             "chat_completions", http_exc,
             username=username, api_key_value=api_key_value, requested_model=requested_model,
             model=model, provider_id=adapter_provider_id or provider_id or "", body=body,
+            log_id=image_request_log_id or _chat_image_log_id_box[0] or None,
         ))
         raise
     except Exception as e:
@@ -3351,10 +3508,9 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             request_body=body, response_body=None,
             success=False, status=details.get("status", "fail"),
             tokens=0, details=details, error_message=error_detail_for_log(e),
+            log_id=image_request_log_id or _chat_image_log_id_box[0] or None,
         )
-        increment_global_stats(success=False)
-        if username != "legacy":
-            increment_user_usage(username, api_key_value, False, 0)
+        await _record_failure_metrics_async(username, api_key_value)
         # 客户端只拿到安全消息，上游原文必须先落日志，否则无法回溯。
         _error_log.error("[chat_completions] FAILED: %s", error_detail_for_log(e))
         raise HTTPException(status_code=client_status_for_upstream_error(e), detail=friendly_error_msg(e))
@@ -3480,9 +3636,7 @@ async def completions(request: Request, authorization: Optional[str] = Header(No
             success=False, status=details.get("status", "fail"),
             tokens=0, details=details, error_message=error_detail_for_log(e),
         )
-        increment_global_stats(success=False)
-        if username != "legacy":
-            increment_user_usage(username, api_key_value, False, 0)
+        await _record_failure_metrics_async(username, api_key_value)
         _error_log.error("FAILED: %s", error_detail_for_log(e))
         raise HTTPException(status_code=client_status_for_upstream_error(e), detail=friendly_error_msg(e))
 
@@ -3518,6 +3672,8 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
         preprocess_request=_policy_preprocess_request,
         conversation_cache_key=_conversation_cache_key,
         reasoning_context=_reasoning_context,
+        tool_only_turns=_tool_only_turns,
+        tool_only_limit=_tool_only_limit(),
         normalize=False,
         log_label="messages",
         capabilities_lookup=_request_capabilities,
@@ -3566,6 +3722,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                     conv_key=conv_key,
                     declared_tools=internal.tools,
                     remember_reasoning_content=_remember_reasoning_content,
+                    tool_only_turns=_tool_only_turns,
                     base_details={**routing_details_from_policy(policy), **_thinking_fields_from_payload(body)},
                 ),
                 media_type="text/event-stream"
@@ -3587,6 +3744,10 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             _app_log.debug("[messages_nonstream] STORED rc key=%s len=%d cache_hit=%d cache_miss=%d",
                           conv_key[:60], len(output.reasoning),
                           output.usage.get("prompt_cache_hit_tokens", 0), output.usage.get("prompt_cache_miss_tokens", 0))
+        if output.tool_calls and not output.text:
+            _tool_only_turns.increment(conv_key)
+        else:
+            _tool_only_turns.reset(conv_key)
         rendered = render_anthropic_message(output, model=model)
         success_details = _finalize_success_details(output, policy=policy, extra=_thinking_fields_from_payload(body))
         status = success_details.get("status", "ok")
@@ -3628,9 +3789,7 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
             success=False, status=details.get("status", "fail"),
             tokens=0, details=details, error_message=error_detail_for_log(e),
         )
-        increment_global_stats(success=False)
-        if username != "legacy":
-            increment_user_usage(username, api_key_value, False, 0)
+        await _record_failure_metrics_async(username, api_key_value)
         _error_log.error("FAILED: %s", error_detail_for_log(e))
         raise HTTPException(status_code=client_status_for_upstream_error(e), detail=friendly_error_msg(e))
 
@@ -3674,18 +3833,19 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
         raise HTTPException(status_code=400, detail="input is required")
 
     # Log Codex request details for debugging
-    tools_count = _tools_count(body)
-    input_len = len(json.dumps(body.get("input", ""), ensure_ascii=False))
-    instructions_len = len(body.get("instructions")) if isinstance(body.get("instructions"), str) else 0
-    # Log input item types for debugging tool loop
-    if isinstance(body.get("input"), list):
-        item_types = {}
-        for item in body["input"]:
-            t = item.get("type", "unknown") if isinstance(item, dict) else "non-dict"
-            item_types[t] = item_types.get(t, 0) + 1
-        _app_log.debug("[responses] model=%s stream=%s tools=%d input_len=%d instructions_len=%d input_types=%s", model, stream, tools_count, input_len, instructions_len, str(item_types))
-    else:
-        _app_log.debug("[responses] model=%s stream=%s tools=%d input_len=%d instructions_len=%d", model, stream, tools_count, input_len, instructions_len)
+    if _app_log.isEnabledFor(logging.DEBUG):
+        tools_count = _tools_count(body)
+        input_len = len(json.dumps(body.get("input", ""), ensure_ascii=False))
+        instructions_len = len(body.get("instructions")) if isinstance(body.get("instructions"), str) else 0
+        # Log input item types for debugging tool loop
+        if isinstance(body.get("input"), list):
+            item_types = {}
+            for item in body["input"]:
+                t = item.get("type", "unknown") if isinstance(item, dict) else "non-dict"
+                item_types[t] = item_types.get(t, 0) + 1
+            _app_log.debug("[responses] model=%s stream=%s tools=%d input_len=%d instructions_len=%d input_types=%s", model, stream, tools_count, input_len, instructions_len, str(item_types))
+        else:
+            _app_log.debug("[responses] model=%s stream=%s tools=%d input_len=%d instructions_len=%d", model, stream, tools_count, input_len, instructions_len)
 
     requested_model = model
     username = user.get("username", "legacy")
@@ -3781,14 +3941,13 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
                 tokens=0, details=fail_details, error_message=error_detail_for_log(exc),
             )
             fail_counters = stats_counters_for_status(fail_details.get("status", "fail"))
-            increment_global_stats(
-                False,
+            await _record_failure_metrics_async(
+                username,
+                api_key_value,
                 degraded=fail_counters.degraded,
                 rejected=fail_counters.rejected,
                 cancelled=fail_counters.cancelled,
             )
-            if username != "legacy":
-                increment_user_usage(username, api_key_value, False, 0)
             raise
         image_provider, image_model = _image_generator_identity(generator)
         details = {**routing_details_from_policy(policy), "request_kind": "image_generation", "responses_mode": "image_generation", "upstream_endpoint": "images/generations", "image_model": image_model, "image_backend_provider": image_provider, "image_backend_model": image_model, "image_backend_type": str(generator.get("backend_type") or ""), "image_fallback_status": "unused", "image_count": len(image_results), "image_bytes": image_results_bytes(image_results)}
@@ -3832,6 +3991,7 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
         image_enabled=image_enabled,
         system_turn=system_turn,
         has_codex_image_function_tool=codex_image_tool,
+        tool_choice=body.get("tool_choice"),
     )
     if should_bridge_image:
         inject_hosted_image_capability(body)
@@ -3862,6 +4022,7 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
     bridge_image_results = []
     bridge_image_model = ""
     image_request_log_id = 0
+    _responses_image_log_id_box = [0]
     try:
         provider_info = resolve_provider(model, provider_id)
         adapter_provider_id = provider_for_log(provider_info, provider_id)
@@ -3920,7 +4081,7 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
                 "image_artifact_count": 0,
                 "status": "running",
             }
-            _image_log_id_box = [0]
+            _image_log_id_box = _responses_image_log_id_box
 
             def _record_running():
                 _image_log_id_box[0] = _record_request_log(
@@ -4120,8 +4281,14 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
                     _remember_response_chain_key(rendered["id"], conv_key)
                 observed = observed_response_tool_types(rendered)
                 if observed:
-                    capability = get_model_responses_capability(adapter_provider_id, model) or {}
-                    update_model_responses_tool_types(adapter_provider_id, model, list(set(capability.get("responses_tool_types") or []) | observed))
+                    def _record_nonstream_tool_types() -> None:
+                        cap = get_model_responses_capability(adapter_provider_id, model) or {}
+                        update_model_responses_tool_types(
+                            adapter_provider_id,
+                            model,
+                            list(set(cap.get("responses_tool_types") or []) | observed),
+                        )
+                    await anyio.to_thread.run_sync(_record_nonstream_tool_types)
                 native_details = apply_outcome_to_details({**routing_details_from_policy(policy), **_thinking_fields_from_payload(body), "responses_mode": "native", "upstream_endpoint": "responses", "fallback_attempts": native_attempts}, success=True)
                 status = native_details.get("status", "ok")
                 await _log_request_async(username, api_key_value, model, adapter_provider_id, "responses", True, tokens, requested_model, details=native_details)
@@ -4271,6 +4438,7 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
                 username=username, api_key_value=api_key_value, requested_model=requested_model,
                 model=model, provider_id=provider_for_log(provider_info, provider_id) or provider_id or "",
                 body=body,
+                log_id=image_request_log_id or _responses_image_log_id_box[0] or None,
             ))
         if _request_details_from_exception(e).get("request_kind") == "image_generation":
             await anyio.to_thread.run_sync(partial(
@@ -4279,7 +4447,7 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
                 requested_model=requested_model, model=model,
                 provider_id=adapter_provider_id, endpoint="responses",
                 request_body=body, exc=e,
-                request_log_id=image_request_log_id or None,
+                request_log_id=image_request_log_id or _responses_image_log_id_box[0] or None,
             ))
         raise
     except Exception as e:
@@ -4304,11 +4472,13 @@ async def responses_endpoint(request: Request, authorization: Optional[str] = He
             request_body=body, response_body=None,
             success=False, status=details.get("status", "fail"),
             tokens=0, details=details, error_message=error_detail_for_log(e),
-            log_id=image_request_log_id or None,
+            log_id=image_request_log_id or _responses_image_log_id_box[0] or None,
         )
-        increment_global_stats(success=False, stateful_fallback_blocked=bool(details.get("stateful_fallback_blocked")))
-        if username != "legacy":
-            increment_user_usage(username, api_key_value, False, 0)
+        await _record_failure_metrics_async(
+            username,
+            api_key_value,
+            stateful_fallback_blocked=bool(details.get("stateful_fallback_blocked")),
+        )
         _error_log.error("FAILED: %s", error_detail_for_log(e))
         raise HTTPException(status_code=client_status_for_upstream_error(e), detail=friendly_error_msg(e))
 
@@ -4412,20 +4582,24 @@ _STREAMED_REASONING_MAX = 16 * 1024
 _STREAMED_TOOL_MAX = 8
 
 
+def _redact_node(value, blocked: set[str]):
+    if isinstance(value, dict):
+        return {
+            key: "[REDACTED]" if str(key).casefold() in blocked else _redact_node(item, blocked)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_node(item, blocked) for item in value]
+    return value
+
+
 def _redact_log_payload(value):
     fields = get_default(
         "request_log_redact_fields",
         ["api_key", "authorization", "cookie", "password", "secret", "token"],
     )
     blocked = {str(field).casefold() for field in fields} if isinstance(fields, list) else set()
-    if isinstance(value, dict):
-        return {
-            key: "[REDACTED]" if str(key).casefold() in blocked else _redact_log_payload(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_log_payload(item) for item in value]
-    return value
+    return _redact_node(value, blocked)
 
 
 def _truncate_payload(value, max_bytes=_PAYLOAD_MAX_BYTES):
@@ -4435,10 +4609,11 @@ def _truncate_payload(value, max_bytes=_PAYLOAD_MAX_BYTES):
         encoded = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = repr(value)
-    if len(encoded.encode('utf-8')) <= max_bytes:
+    encoded_bytes = encoded.encode("utf-8")
+    if len(encoded_bytes) <= max_bytes:
         return value
-    truncated = encoded.encode('utf-8')[:max_bytes].decode('utf-8', errors='ignore')
-    return {'_truncated': True, 'original_bytes': len(encoded.encode('utf-8')), 'data': truncated + '...'}
+    truncated = encoded_bytes[:max_bytes].decode("utf-8", errors="ignore")
+    return {"_truncated": True, "original_bytes": len(encoded_bytes), "data": truncated + "..."}
 
 def _compact_text(value, max_chars):
     if value is None:
