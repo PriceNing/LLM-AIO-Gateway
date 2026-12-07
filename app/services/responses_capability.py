@@ -19,11 +19,24 @@ from app.adapters.responses import post_native_response
 
 RESPONSES_CAPABILITY_PROBE_MARKER = "auto_probe_v2"
 
+
+def parse_iso_utc(value) -> datetime:
+    """Python 3.10 的 datetime.fromisoformat 不接受尾部 "Z"（该格式 3.11 才支持）。
+
+    仓内写入侧统一用 isoformat() 产出 "+00:00" 偏移，但历史行或外部写入的数据可能带 Z；
+    解析前先把单个尾部 Z 归一化，保证 3.10 与 3.11+ 的新鲜度判定一致。非字符串入参
+    原样透传，由调用点的 TypeError 兜底维持既有行为。
+    """
+    if isinstance(value, str) and value[-1:] in ("Z", "z"):
+        value = value[:-1] + "+00:00"
+    return datetime.fromisoformat(value)
+
+
 def responses_capability_is_fresh(capability: dict | None) -> bool:
     if not capability or not capability.get("responses_expires_at"):
         return False
     try:
-        return datetime.fromisoformat(capability["responses_expires_at"]) > datetime.now(timezone.utc)
+        return parse_iso_utc(capability["responses_expires_at"]) > datetime.now(timezone.utc)
     except (TypeError, ValueError):
         return False
 
@@ -33,7 +46,7 @@ def responses_tools_capability_is_fresh(capability: dict | None) -> bool:
     if not capability or not capability.get("responses_tools_expires_at"):
         return False
     try:
-        return datetime.fromisoformat(capability["responses_tools_expires_at"]) > datetime.now(timezone.utc)
+        return parse_iso_utc(capability["responses_tools_expires_at"]) > datetime.now(timezone.utc)
     except (TypeError, ValueError):
         return False
 

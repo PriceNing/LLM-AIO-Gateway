@@ -3,7 +3,8 @@ import hmac
 import secrets
 import threading
 import time as _time
-from datetime import UTC, datetime, timedelta
+# UTC 这个常量的导入名是 Python 3.11 才加的写法；支持范围含 3.10，统一用 timezone.utc。
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.config import get_default
@@ -145,7 +146,7 @@ def create_session(username: str) -> str:
     with _sessions_lock:
         _sessions[token] = {
             "username": username,
-            "expires_at": datetime.now(UTC) + timedelta(hours=session_ttl_hours()),
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=session_ttl_hours()),
         }
     return token
 
@@ -155,7 +156,7 @@ def get_session_username(token: str) -> Optional[str]:
         session = _sessions.get(token)
         if not session:
             return None
-        if session["expires_at"] < datetime.now(UTC):
+        if session["expires_at"] < datetime.now(timezone.utc):
             _sessions.pop(token, None)
             return None
         return session["username"]
@@ -230,7 +231,7 @@ def _cleanup_expired_sessions() -> None:
     """Periodically remove expired sessions to prevent memory leaks."""
     while not _stop_cleanup.is_set():
         try:
-            now = datetime.now(UTC)
+            now = datetime.now(timezone.utc)
             with _sessions_lock:
                 expired = [t for t, s in _sessions.items() if s["expires_at"] < now]
                 for t in expired:

@@ -97,32 +97,32 @@ def test_delete_session():
 
 
 def test_expired_session(monkeypatch):
-    from datetime import UTC, datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     token = create_session("expiring")
     # Manipulate the session's expiry to be in the past
     from app import security
     original_session = security._sessions[token]
     security._sessions[token] = {
         "username": "expiring",
-        "expires_at": datetime.now(UTC) - timedelta(hours=1),
+        "expires_at": datetime.now(timezone.utc) - timedelta(hours=1),
     }
     assert get_session_username(token) is None
 
 
 def test_session_cleanup_removes_expired(monkeypatch):
-    from datetime import UTC, datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     from app import security
 
     # Create sessions with past expiry
     for i in range(5):
         token = create_session(f"user-{i}")
         security._sessions[token]["expires_at"] = (
-            datetime.now(UTC) - timedelta(hours=1)
+            datetime.now(timezone.utc) - timedelta(hours=1)
         )
 
     # Force cleanup
     from app.security import _cleanup_expired_sessions
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
     expired = [t for t, s in list(security._sessions.items())
                if s.get("expires_at") and s["expires_at"] < now]
     for t in expired:
